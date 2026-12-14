@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -12,6 +13,10 @@ from app.config import settings
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalized_title(title: str) -> str:
+    return re.sub(r"[\W_]+", "", title.casefold(), flags=re.UNICODE)
 
 
 @contextmanager
@@ -48,6 +53,7 @@ def initialize_database() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 unique_key TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL,
+                title_normalized TEXT NOT NULL DEFAULT '',
                 url TEXT NOT NULL,
                 summary TEXT NOT NULL DEFAULT '',
                 published_at TEXT,
@@ -74,6 +80,18 @@ def initialize_database() -> None:
                 error TEXT NOT NULL DEFAULT ''
             );
 
+            CREATE TABLE IF NOT EXISTS source_health (
+                source_key TEXT PRIMARY KEY,
+                source_name TEXT NOT NULL,
+                last_attempt_at TEXT,
+                last_success_at TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                item_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                poll_interval_minutes INTEGER NOT NULL DEFAULT 60
+            );
+
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -96,6 +114,27 @@ def initialize_database() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_browser_notifications_created
                 ON browser_notifications(created_at DESC);
+            """
+        )
+        story_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(stories)").fetchall()
+        }
+        if "title_normalized" not in story_columns:
+            conn.execute(
+                "ALTER TABLE stories ADD COLUMN title_normalized TEXT NOT NULL DEFAULT ''"
+            )
+        rows = conn.execute(
+            "SELECT id, title FROM stories WHERE title_normalized = ''"
+        ).fetchall()
+        conn.executemany(
+            "UPDATE stories SET title_normalized = ? WHERE id = ?",
+            [(normalized_title(str(row["title"])), int(row["id"])) for row in rows],
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_stories_title_normalized
+            ON stories(title_normalized)
             """
         )
 
@@ -162,7 +201,15 @@ def set_email_recipient(email: str) -> None:
 def list_stories(limit: int = 60) -> list[dict[str, Any]]:
     with connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM stories ORDER BY first_seen_at DESC LIMIT ?",
+            """
+            SELECT id, unique_key, title, url, summary, published_at, first_seen_at,
+                   relevance_score, confidence_score, evidence_status,
+                   assessment_reason, source_names, publisher_names, evidence_urls,
+                   matched_queries, notified_at
+            FROM stories
+            ORDER BY first_seen_at DESC
+            LIMIT ?
+            """,
             (limit,),
         ).fetchall()
     stories = _dict_rows(rows)
@@ -248,29 +295,60 @@ def upsert_story(
 ) -> tuple[int, bool, bool]:
     with connection() as conn:
         existing = conn.execute(
-            "SELECT id, notified_at FROM stories WHERE unique_key = ?",
-            (unique_key,),
+            """
+            SELECT id, notified_at, source_names, publisher_names, evidence_urls,
+                   matched_queries
+            FROM stories
+            WHERE unique_key = ? OR (? != '' AND title_normalized = ?)
+            ORDER BY CASE WHEN unique_key = ? THEN 0 ELSE 1 END
+            LIMIT 1
+            """,
+            (unique_key, normalized_title(title), normalized_title(title), unique_key),
         ).fetchone()
         if existing:
+            merged_source_names = list(
+                dict.fromkeys(
+                    json.loads(existing["source_names"]) + source_names
+                )
+            )
+            merged_publishers = list(
+                dict.fromkeys(
+                    json.loads(existing["publisher_names"]) + publisher_names
+                )
+            )
+            merged_evidence_urls = list(
+                dict.fromkeys(
+                    json.loads(existing["evidence_urls"]) + evidence_urls
+                )
+            )
+            merged_queries = list(
+                dict.fromkeys(
+                    json.loads(existing["matched_queries"]) + matched_queries
+                )
+            )
             conn.execute(
                 """
-                UPDATE stories SET summary = ?, published_at = ?,
-                    relevance_score = ?, confidence_score = ?, evidence_status = ?,
+                UPDATE stories SET title = ?, title_normalized = ?,
+                    summary = ?, published_at = ?,
+                    relevance_score = MAX(relevance_score, ?),
+                    confidence_score = MAX(confidence_score, ?), evidence_status = ?,
                     assessment_reason = ?, source_names = ?, publisher_names = ?,
                     evidence_urls = ?, matched_queries = ?
                 WHERE id = ?
                 """,
                 (
+                    title,
+                    normalized_title(title),
                     summary,
                     published_at,
                     relevance_score,
                     confidence_score,
                     evidence_status,
                     assessment_reason,
-                    json.dumps(source_names, ensure_ascii=False),
-                    json.dumps(publisher_names, ensure_ascii=False),
-                    json.dumps(evidence_urls, ensure_ascii=False),
-                    json.dumps(matched_queries, ensure_ascii=False),
+                    json.dumps(merged_source_names, ensure_ascii=False),
+                    json.dumps(merged_publishers, ensure_ascii=False),
+                    json.dumps(merged_evidence_urls, ensure_ascii=False),
+                    json.dumps(merged_queries, ensure_ascii=False),
                     existing["id"],
                 ),
             )
@@ -279,14 +357,15 @@ def upsert_story(
         cursor = conn.execute(
             """
             INSERT INTO stories (
-                unique_key, title, url, summary, published_at, first_seen_at,
+                unique_key, title, title_normalized, url, summary, published_at, first_seen_at,
                 relevance_score, confidence_score, evidence_status, assessment_reason,
                 source_names, publisher_names, evidence_urls, matched_queries
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 unique_key,
                 title,
+                normalized_title(title),
                 url,
                 summary,
                 published_at,
@@ -350,6 +429,90 @@ def remove_source_states(source_keys: set[str]) -> None:
             f"DELETE FROM source_states WHERE source_key IN ({placeholders})",
             keys,
         )
+
+
+def remove_source_health(source_keys: set[str]) -> None:
+    if not source_keys:
+        return
+    keys = sorted(source_keys)
+    placeholders = ", ".join("?" for _ in keys)
+    with connection() as conn:
+        conn.execute(
+            f"DELETE FROM source_health WHERE source_key IN ({placeholders})",
+            keys,
+        )
+
+
+def record_source_health(
+    source_key: str,
+    source_name: str,
+    *,
+    succeeded: bool,
+    item_count: int = 0,
+    error: str = "",
+    poll_interval_minutes: int = 60,
+) -> None:
+    attempted_at = utc_now()
+    status = "ok" if succeeded else "retrying"
+    failures = 0 if succeeded else 1
+    with connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO source_health (
+                source_key, source_name, last_attempt_at, last_success_at,
+                consecutive_failures, status, item_count, error,
+                poll_interval_minutes
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_key) DO UPDATE SET
+                source_name = excluded.source_name,
+                last_attempt_at = excluded.last_attempt_at,
+                last_success_at = CASE
+                    WHEN excluded.status = 'ok' THEN excluded.last_attempt_at
+                    ELSE source_health.last_success_at
+                END,
+                consecutive_failures = CASE
+                    WHEN excluded.status = 'ok' THEN 0
+                    ELSE source_health.consecutive_failures + 1
+                END,
+                status = CASE
+                    WHEN excluded.status = 'ok' THEN 'ok'
+                    WHEN source_health.consecutive_failures + 1 >= 3 THEN 'error'
+                    ELSE 'retrying'
+                END,
+                item_count = CASE
+                    WHEN excluded.status = 'ok' THEN excluded.item_count
+                    ELSE source_health.item_count
+                END,
+                error = excluded.error,
+                poll_interval_minutes = excluded.poll_interval_minutes
+            """,
+            (
+                source_key,
+                source_name,
+                attempted_at,
+                attempted_at if succeeded else None,
+                failures,
+                status,
+                item_count if succeeded else 0,
+                error,
+                poll_interval_minutes,
+            ),
+        )
+
+
+def list_source_health() -> list[dict[str, Any]]:
+    with connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT source_key, source_name, last_attempt_at, last_success_at,
+                   consecutive_failures, status, item_count, error,
+                   poll_interval_minutes
+            FROM source_health
+            ORDER BY source_name, source_key
+            """
+        ).fetchall()
+    return _dict_rows(rows)
 
 
 def list_source_states() -> list[dict[str, Any]]:

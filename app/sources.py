@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
@@ -14,6 +14,8 @@ import feedparser
 import httpx
 from bs4 import BeautifulSoup
 
+from app import database
+from app.database import normalized_title
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -23,6 +25,10 @@ MAX_FEED_ENTRIES = 35
 
 class SourceError(RuntimeError):
     """A public source could not be fetched or parsed safely."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -52,9 +58,27 @@ class SourceDefinition:
     url: str
     kind: str
     is_primary: bool = False
+    poll_interval_minutes: int = 60
+    max_attempts: int = 2
+    retry_base_seconds: float = 1.0
+    max_backoff_minutes: int = 360
 
 
 STATIC_SOURCES = (
+    SourceDefinition(
+        "baidu-hot",
+        "百度热搜",
+        "https://top.baidu.com/api/board?platform=wise&tab=realtime",
+        "baidu_json",
+        poll_interval_minutes=15,
+    ),
+    SourceDefinition(
+        "toutiao-hot",
+        "今日头条热榜",
+        "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
+        "toutiao_json",
+        poll_interval_minutes=15,
+    ),
     SourceDefinition(
         "ithome",
         "IT之家",
@@ -79,6 +103,12 @@ STATIC_SOURCES = (
         "https://www.oschina.net/news/rss",
         "feed",
     ),
+    SourceDefinition(
+        "ruanyifeng",
+        "阮一峰的网络日志",
+        "https://www.ruanyifeng.com/blog/atom.xml",
+        "feed",
+    ),
 )
 DOMESTIC_SOURCE_KEYS = frozenset(source.key for source in STATIC_SOURCES)
 RETIRED_SOURCE_KEYS = frozenset(
@@ -94,7 +124,10 @@ class SourceCollector:
         self._client = httpx.AsyncClient(
             timeout=settings.fetch_timeout_seconds,
             follow_redirects=False,
-            headers={"User-Agent": self._user_agent()},
+            headers={
+                "User-Agent": self._user_agent(),
+                "Accept": "application/json, application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+            },
         )
 
     async def close(self) -> None:
@@ -129,12 +162,50 @@ class SourceCollector:
                     name=f"{name} · {query}",
                     url=template.format(query=quote_plus(query)),
                     kind="feed",
+                    poll_interval_minutes=30,
                 )
                 definitions.append(definition)
         return definitions
 
-    async def collect(self, monitors: list[dict[str, object]]) -> list[SourceResult]:
-        definitions = self.definitions_for(monitors)
+    @staticmethod
+    def _is_due(
+        definition: SourceDefinition,
+        health: dict[str, object] | None,
+        now: datetime,
+    ) -> bool:
+        if health is None or not health.get("last_attempt_at"):
+            return True
+        try:
+            last_attempt = datetime.fromisoformat(str(health["last_attempt_at"]))
+        except ValueError:
+            return True
+        if last_attempt.tzinfo is None:
+            last_attempt = last_attempt.replace(tzinfo=timezone.utc)
+        failures = int(health.get("consecutive_failures", 0))
+        multiplier = 1 if failures == 0 else 2 ** min(failures, 5)
+        delay_minutes = min(
+            definition.poll_interval_minutes * multiplier,
+            definition.max_backoff_minutes,
+        )
+        return now >= last_attempt.astimezone(timezone.utc) + timedelta(
+            minutes=delay_minutes
+        )
+
+    async def collect(
+        self,
+        monitors: list[dict[str, object]],
+        *,
+        force: bool = False,
+    ) -> list[SourceResult]:
+        health_by_key = {
+            str(item["source_key"]): item for item in database.list_source_health()
+        }
+        now = datetime.now(timezone.utc)
+        definitions = [
+            definition
+            for definition in self.definitions_for(monitors)
+            if force or self._is_due(definition, health_by_key.get(definition.key), now)
+        ]
         return list(
             await asyncio.gather(
                 *(self._collect_definition(definition) for definition in definitions)
@@ -142,21 +213,45 @@ class SourceCollector:
         )
 
     async def _collect_definition(self, definition: SourceDefinition) -> SourceResult:
-        try:
-            response = await self._get_public_url(definition.url)
-            if definition.kind == "feed":
-                items = self._parse_feed(response.text, definition)
-            else:
-                items = self._parse_html(response.text, definition)
-            return SourceResult(definition.key, definition.name, items)
-        except (httpx.HTTPError, SourceError, ValueError) as exc:
-            logger.warning("Source %s failed: %s", definition.name, exc)
-            return SourceResult(
-                definition.key,
-                definition.name,
-                [],
-                error=f"{definition.name}: {exc}",
-            )
+        for attempt in range(definition.max_attempts):
+            try:
+                response = await self._get_public_url(definition.url)
+                if definition.kind == "feed":
+                    items = self._parse_feed(response.text, definition)
+                elif definition.kind == "baidu_json":
+                    items = self._parse_baidu_hotlist(response.json(), definition)
+                elif definition.kind == "toutiao_json":
+                    items = self._parse_toutiao_hotlist(response.json(), definition)
+                else:
+                    items = self._parse_html(response.text, definition)
+                return SourceResult(definition.key, definition.name, items)
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                if attempt + 1 < definition.max_attempts:
+                    await asyncio.sleep(definition.retry_base_seconds * 2**attempt)
+                    continue
+                return self._failed_result(definition, exc)
+            except SourceError as exc:
+                if exc.retryable and attempt + 1 < definition.max_attempts:
+                    await asyncio.sleep(definition.retry_base_seconds * 2**attempt)
+                    continue
+                return self._failed_result(definition, exc)
+            except (httpx.HTTPError, ValueError) as exc:
+                return self._failed_result(definition, exc)
+        raise RuntimeError("Source collection ended without a result.")
+
+    @staticmethod
+    def _failed_result(
+        definition: SourceDefinition,
+        exc: Exception,
+    ) -> SourceResult:
+        logger.warning("Source %s failed: %s", definition.name, exc)
+        detail = str(exc) or type(exc).__name__
+        return SourceResult(
+            definition.key,
+            definition.name,
+            [],
+            error=f"{definition.name}: {detail}",
+        )
 
     async def _get_public_url(self, url: str) -> httpx.Response:
         parsed = urlsplit(url)
@@ -176,7 +271,8 @@ class SourceCollector:
                     parser.parse(robots_response.text.splitlines())
                 else:
                     raise SourceError(
-                        f"robots.txt returned HTTP {robots_response.status_code}; skipping this host"
+                        f"robots.txt returned HTTP {robots_response.status_code}; skipping this host",
+                        retryable=robots_response.status_code >= 500,
                     )
                 self._robots[host] = parser
 
@@ -189,8 +285,13 @@ class SourceCollector:
                 float(robot.crawl_delay(self._user_agent()) or 0),
             )
             response = await self._request_after_delay(host, url, delay)
-            if response.status_code == 429 or response.status_code >= 500:
-                raise SourceError(f"source returned HTTP {response.status_code}")
+            if response.status_code == 429:
+                raise SourceError("source returned HTTP 429")
+            if response.status_code >= 500:
+                raise SourceError(
+                    f"source returned HTTP {response.status_code}",
+                    retryable=True,
+                )
             if 300 <= response.status_code < 400:
                 raise SourceError(
                     "source redirected; configure its final HTTPS URL instead"
@@ -243,6 +344,86 @@ class SourceCollector:
                     is_primary=definition.is_primary,
                 )
             )
+        return items
+
+    @staticmethod
+    def _parse_baidu_hotlist(
+        payload: dict[str, object],
+        definition: SourceDefinition,
+    ) -> list[SourceItem]:
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            raise SourceError("Baidu hot-list response was not successful")
+        data = payload.get("data")
+        cards = data.get("cards", []) if isinstance(data, dict) else []
+        if not isinstance(cards, list):
+            raise SourceError("Baidu hot-list response had no card list")
+        items: list[SourceItem] = []
+        seen: set[str] = set()
+
+        def find_entries(value: object) -> None:
+            if isinstance(value, dict):
+                title = str(value.get("word", "")).strip()
+                url = str(value.get("url", "")).strip()
+                if title and urlsplit(url).scheme == "https":
+                    canonical_url = SourceCollector._canonical_url(url)
+                    if canonical_url not in seen:
+                        seen.add(canonical_url)
+                        items.append(
+                            SourceItem(
+                                source_key=definition.key,
+                                source_name=definition.name,
+                                title=title[:400],
+                                url=canonical_url,
+                                summary=f"百度实时热搜第 {len(items) + 1} 位。",
+                                published_at=None,
+                                publisher=definition.name,
+                                is_primary=False,
+                            )
+                        )
+                for child in value.values():
+                    find_entries(child)
+            elif isinstance(value, list):
+                for child in value:
+                    find_entries(child)
+
+        find_entries(cards)
+        if not items:
+            raise SourceError("Baidu hot-list contained no recognizable entries")
+        return items[:MAX_FEED_ENTRIES]
+
+    @staticmethod
+    def _parse_toutiao_hotlist(
+        payload: dict[str, object],
+        definition: SourceDefinition,
+    ) -> list[SourceItem]:
+        if not isinstance(payload, dict) or payload.get("status") != "success":
+            raise SourceError("Toutiao hot-list response was not successful")
+        entries = payload.get("data")
+        if not isinstance(entries, list):
+            raise SourceError("Toutiao hot-list response had no entries")
+
+        items: list[SourceItem] = []
+        for entry in entries[:MAX_FEED_ENTRIES]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("Title", "")).strip()
+            url = str(entry.get("Url", "")).strip()
+            if not title or urlsplit(url).scheme != "https":
+                continue
+            items.append(
+                SourceItem(
+                    source_key=definition.key,
+                    source_name=definition.name,
+                    title=title[:400],
+                    url=SourceCollector._canonical_url(url),
+                    summary=f"今日头条热榜热度值：{entry.get('HotValue', '未知')}。",
+                    published_at=None,
+                    publisher=definition.name,
+                    is_primary=False,
+                )
+            )
+        if not items:
+            raise SourceError("Toutiao hot-list contained no recognizable entries")
         return items
 
     @staticmethod
@@ -315,7 +496,3 @@ def publisher_domain(publisher: str, url: str) -> str:
     if hostname in {"news.google.com", "www.bing.com"}:
         return re.sub(r"\s+", " ", publisher.strip().lower())
     return hostname.removeprefix("www.")
-
-
-def normalized_title(title: str) -> str:
-    return re.sub(r"[\W_]+", "", title.casefold(), flags=re.UNICODE)

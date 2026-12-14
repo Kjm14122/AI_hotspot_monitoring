@@ -169,18 +169,30 @@ function renderSources(sources) {
   byId("source-total").textContent = String(sources.length).padStart(2, "0");
   byId("metric-source-caption").textContent = sources.length ? `${okay} 个来源最近可用` : "等待首次扫描";
   byId("source-list").innerHTML = sources.length
-    ? sources.slice(0, 8).map((source) => {
-      const tone = source.status === "ok" ? "ok" : source.status === "pending" ? "" : "error";
+    ? sources.map((source) => {
+      const tone = source.status === "ok"
+        ? "ok"
+        : source.status === "pending"
+          ? ""
+          : source.status === "retrying"
+            ? "retrying"
+            : "error";
       const label = source.status === "ok"
         ? `${source.item_count} 条`
         : source.status === "pending"
           ? "待扫描"
-          : "不可用";
+          : source.status === "retrying"
+            ? `重试 ${source.consecutive_failures}/3`
+            : "异常";
+      const lastSuccess = source.last_success_at
+        ? `上次成功：${formatClock(source.last_success_at)}`
+        : "尚无成功记录";
+      const policy = `每 ${source.poll_interval_minutes} 分钟检查，单轮最多尝试 ${source.max_attempts} 次`;
       return `
-        <div class="source-row" title="${escapeHtml(source.error || `${source.item_count} 条线索`)}">
+        <div class="source-row" title="${escapeHtml([policy, lastSuccess, source.error].filter(Boolean).join(" · "))}">
           <span class="source-dot ${tone}" aria-hidden="true"></span>
           <span class="source-name">${escapeHtml(source.source_name)}</span>
-          <span class="source-state ${tone === "error" ? "error" : ""}">${label}</span>
+          <span class="source-state ${tone}">${label}</span>
         </div>`;
     }).join("")
     : '<p class="source-empty">扫描后显示各来源状态。</p>';

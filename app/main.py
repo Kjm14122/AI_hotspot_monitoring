@@ -51,6 +51,7 @@ class EmailInput(BaseModel):
 async def lifespan(app: FastAPI):
     database.initialize_database()
     database.remove_source_states(RETIRED_SOURCE_KEYS)
+    database.remove_source_health(RETIRED_SOURCE_KEYS)
     scanner = HotspotScanner()
     app.state.scanner = scanner
     poll_task = asyncio.create_task(polling_loop(scanner), name="signal-harbor-polling")
@@ -86,11 +87,16 @@ async def overview(request: Request) -> dict[str, object]:
     scanner: HotspotScanner = request.app.state.scanner
     monitors = database.list_monitors()
     enabled_monitors = [monitor for monitor in monitors if monitor["enabled"]]
+    definitions = SourceCollector.definitions_for(enabled_monitors)
+    scheduler_interval = min(
+        settings.poll_interval_minutes,
+        *(definition.poll_interval_minutes for definition in definitions),
+    )
     saved_sources = {
-        source["source_key"]: source for source in database.list_source_states()
+        source["source_key"]: source for source in database.list_source_health()
     }
     sources = []
-    for definition in SourceCollector.definitions_for(enabled_monitors):
+    for definition in definitions:
         state = saved_sources.get(definition.key, {})
         sources.append(
             {
@@ -99,6 +105,12 @@ async def overview(request: Request) -> dict[str, object]:
                 "status": state.get("status", "pending"),
                 "item_count": state.get("item_count", 0),
                 "error": state.get("error", ""),
+                "last_attempt_at": state.get("last_attempt_at"),
+                "last_success_at": state.get("last_success_at"),
+                "consecutive_failures": state.get("consecutive_failures", 0),
+                "poll_interval_minutes": definition.poll_interval_minutes,
+                "max_attempts": definition.max_attempts,
+                "retry_base_seconds": definition.retry_base_seconds,
             }
         )
     return {
@@ -111,7 +123,7 @@ async def overview(request: Request) -> dict[str, object]:
         "email_recipient": database.get_email_recipient(),
         "siliconflow_configured": bool(settings.siliconflow_api_key),
         "smtp_configured": bool(settings.smtp_host and settings.smtp_from),
-        "poll_interval_minutes": settings.poll_interval_minutes,
+        "poll_interval_minutes": scheduler_interval,
         "scan_running": scanner.is_running,
     }
 

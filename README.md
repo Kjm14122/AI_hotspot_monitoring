@@ -22,7 +22,9 @@ A small, local-first hotspot monitor. It combines public feeds and permitted pub
 
 5. Open <http://127.0.0.1:8000>, add a keyword or topic, configure the recipient email, and choose **Scan now**.
 
-The local MVP uses SQLite at `data/hotspots.sqlite3`. Never commit `.env`, API keys, mail credentials, or live user data. The crawler honors `robots.txt`, uses a descriptive User-Agent, and spaces requests to each host.
+The local MVP uses SQLite at `data/hotspots.sqlite3`. Never commit `.env`, API keys, mail credentials, or live user data. The collector uses a stable descriptive User-Agent, honors `robots.txt`, and spaces requests to each host. Public Chinese hot lists are combined with free RSS/Atom feeds; source health and per-source polling settings are visible in the dashboard. No search-source API key or browser binary is required.
+
+The source registry and per-source polling/retry settings live in `app/sources.py`. The collector does not bypass login, robots, rate limits, or anti-bot controls; some social account feeds may therefore remain unavailable unless a permitted public no-login source exists.
 
 ## Configure email
 

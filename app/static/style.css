@@ -246,14 +246,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .icon-button.delete:hover { background: #f8e6e1; color: #bc594b; }
 .source-count { border-radius: 5px; background: #eff1e8; color: #7b8c4c; padding: 4px 6px; font: 9px var(--mono); }
 .source-description { margin: 8px 0 11px; color: #a0a7a1; font-family: var(--cn); font-size: 9px; }
-.source-list { display: grid; gap: 7px; }
+.source-list { display: grid; gap: 7px; max-height: 280px; overflow-y: auto; padding-right: 3px; }
 .source-row { display: grid; grid-template-columns: 7px 1fr auto; align-items: center; gap: 7px; min-height: 21px; }
 .source-dot { width: 5px; height: 5px; border-radius: 50%; background: #bfc7bd; }
 .source-dot.ok { background: #9ab853; box-shadow: 0 0 5px #9ab8535c; }
 .source-dot.error { background: #e77b67; box-shadow: 0 0 5px #e77b6755; }
+.source-dot.retrying { background: #d3a65c; box-shadow: 0 0 5px #d3a65c55; }
 .source-name { color: #6c7774; font-family: var(--cn); font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-state { color: #a1a8a3; font: 7px var(--mono); }
 .source-state.error { color: #c45c4d; }
+.source-state.retrying { color: #a57d36; }
 .source-policy { border-top: 1px solid #eeeee8; margin-top: 11px; padding-top: 9px; color: #9da69f; font-family: var(--cn); font-size: 8px; }
 .source-policy span { color: #8a9e51; padding-right: 4px; }
 .mail-icon { color: #9cae63; font-size: 13px; }

@@ -50,33 +50,33 @@ class HotspotScanner:
             self._manual_task is not None and not self._manual_task.done()
         ):
             return False
-        self._manual_task = asyncio.create_task(self.scan_all())
+        self._manual_task = asyncio.create_task(self.scan_all(force=True))
         return True
 
-    async def scan_all(self) -> None:
+    async def scan_all(self, *, force: bool = False) -> None:
         async with self._scan_lock:
             started_at = database.utc_now()
             database.update_scan_state("in_progress", started_at=started_at)
             errors: list[str] = []
             monitors = [monitor for monitor in database.list_monitors() if monitor["enabled"]]
             try:
-                source_results = await self.collector.collect(monitors)
+                source_results = await self.collector.collect(monitors, force=force)
+                definitions = {
+                    definition.key: definition
+                    for definition in self.collector.definitions_for(monitors)
+                }
                 for result in source_results:
+                    definition = definitions[result.source_key]
+                    database.record_source_health(
+                        result.source_key,
+                        result.source_name,
+                        succeeded=not result.error,
+                        item_count=len(result.items),
+                        error=result.error,
+                        poll_interval_minutes=definition.poll_interval_minutes,
+                    )
                     if result.error:
                         errors.append(result.error)
-                        database.record_source_state(
-                            result.source_key,
-                            result.source_name,
-                            "error",
-                            error=result.error,
-                        )
-                    else:
-                        database.record_source_state(
-                            result.source_key,
-                            result.source_name,
-                            "ok",
-                            item_count=len(result.items),
-                        )
 
                 for monitor in monitors:
                     monitor_id = int(monitor["id"])
@@ -245,7 +245,15 @@ class HotspotScanner:
 
 async def polling_loop(scanner: HotspotScanner) -> None:
     while True:
-        await asyncio.sleep(settings.poll_interval_minutes * 60)
+        monitors = [
+            monitor for monitor in database.list_monitors() if monitor["enabled"]
+        ]
+        definitions = scanner.collector.definitions_for(monitors)
+        scheduler_interval = min(
+            settings.poll_interval_minutes,
+            *(definition.poll_interval_minutes for definition in definitions),
+        )
+        await asyncio.sleep(scheduler_interval * 60)
         await scanner.scan_all()
 
 

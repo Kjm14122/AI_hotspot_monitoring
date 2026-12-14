@@ -6,8 +6,8 @@
 - Delivery order: finish and verify the web MVP first; request user acceptance; only then create the Agent Skill.
 - UI: skip UX Pilot canvas; implement a distinctive, responsive interface following the installed `ui-design` skill.
 - Notifications: email.
-- Discovery: combine public RSS/Atom feeds, official blogs, GitHub Trending, search-result RSS pages, and Chinese technology/news sources. Do not rely on one source.
-- Web MVP: implemented; 6 automated tests pass; local health endpoint returns `ok`.
+- Discovery: combine permitted domestic hot-list JSON, public RSS/Atom feeds, and two international keyword-search feeds. Do not rely on one source or crawl sources disallowed by robots.txt.
+- Web MVP: implemented; 18 automated tests pass; local health endpoint returns `ok`.
 - Acceptance: awaiting user review. No live scan was run during testing; add SiliconFlow and SMTP settings to `.env` before expecting AI assessments or email delivery.
 - AI provider: migrated from OpenRouter to SiliconFlow on 2026-12-14; no real API key was migrated or reused.
 
@@ -21,7 +21,7 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 
 - Create, list, enable/disable, and remove monitored keywords.
 - Show when each source was last checked and report source/configuration failures visibly.
-- Deduplicate stories by canonical URL and avoid duplicate notifications.
+- Deduplicate stories by canonical URL and normalized title; avoid duplicate notifications while merging source provenance.
 - Keep original source links, publisher, and publication/observation times visible.
 
 ### Topic discovery
@@ -61,10 +61,14 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 
 ### Current source mix
 
-- Domestic free RSS feeds: IT之家, 少数派, InfoQ 中文, and 开源中国.
+- Domestic public hot lists: 百度热搜 and 今日头条热榜. These are trend lists rather than arbitrary keyword-search APIs; each entry is locally matched against enabled monitor text.
+- Domestic free RSS/Atom feeds: IT之家, 少数派, InfoQ 中文, 开源中国, and 阮一峰的网络日志. 36氪 and 虎嗅 are not active until their candidate feed URLs return parseable feeds through the compliant collector.
 - The only international sources are Google News RSS and Bing News RSS; each receives the user's monitor query directly.
-- Domestic feed entries are matched against normalized monitor text in the title and excerpt before AI assessment. This avoids sending unrelated feed items to the model while retaining AI relevance and evidence checks.
-- These feeds were checked through the application's robots-aware collector; their availability is still shown per scan because publisher feeds may change.
+- RSS and hot-list entries are matched against normalized monitor text in the title and excerpt before AI assessment. Similar titles from separate feeds are grouped, and persisted records merge normalized-title matches and source provenance.
+- Every source has independent polling/retry settings. Source health is persisted in SQLite with last attempt/success, consecutive failures and result count; three failures mark a source abnormal. Transient errors receive bounded exponential retries/backoff. A stable, descriptive User-Agent is used; robots restrictions, 429s and access controls are never bypassed.
+- The Baidu and Toutiao JSON routes returned public JSON and were permitted by their robots.txt at verification time. Endpoint contracts can change; health errors remain visible and other sources continue.
+- Weibo, Zhihu and Bilibili candidate JSON paths were disallowed by robots.txt in verification and are not crawled. Direct account following on those platforms is deferred until a public, permitted, no-login/no-key feed or endpoint can be verified. Account names are not silently mapped to ambiguous profiles.
+- Playwright is intentionally excluded from the initial implementation because its browser runtime requires a separate download beyond pip.
 
 ## UI direction
 
@@ -114,7 +118,7 @@ Create a distinctive “Signal Harbor” newsroom console rather than a generic 
 - FastAPI Jinja templates: <https://fastapi.tiangolo.com/advanced/templates/>
 - Feedparser RSS/Atom entry fields and date variants: <https://feedparser.readthedocs.io/en/latest/common-rss-elements.html>
 - Python `urllib.robotparser` for robots permissions and crawl-delay: <https://docs.python.org/3/library/urllib.robotparser.html>
-- Active domestic feeds: IT之家 <https://www.ithome.com/rss/>, 少数派 <https://sspai.com/feed>, InfoQ 中文 <https://www.infoq.cn/feed>, and 开源中国 <https://www.oschina.net/news/rss>.
+- Active domestic hot-list endpoints: Baidu Hot Search and Toutiao hot board. Active domestic feeds: IT之家 <https://www.ithome.com/rss/>, 少数派 <https://sspai.com/feed>, InfoQ 中文 <https://www.infoq.cn/feed>, 开源中国 <https://www.oschina.net/news/rss>, and 阮一峰 <https://www.ruanyifeng.com/blog/atom.xml>.
 - The previous OpenAI, Google DeepMind, NVIDIA China, 机器之心, and GitHub Trending sources are no longer polled. Google News RSS and Bing News RSS remain the only international sources and receive monitor queries directly.
 - Search-result RSS candidates: Google News RSS search (`https://news.google.com/rss/search?q={query}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans`) and Bing News RSS (`https://www.bing.com/news/search?q={query}&format=RSS`). These are public web endpoints, not a guarantee of stable contracts; failures must be reported and other source adapters must continue. Local access, robots rules, and the providers' terms still apply.
 

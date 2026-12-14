@@ -16,6 +16,7 @@ from app.sources import (
     DOMESTIC_SOURCE_KEYS,
     STATIC_SOURCES,
     SourceCollector,
+    SourceDefinition,
     SourceError,
     SourceItem,
     SourceResult,
@@ -56,7 +57,9 @@ def test_feed_parser_keeps_provenance_and_strips_markup():
     assert items[0].source_name == "Fixture feed"
 
 
-def test_collector_uses_domestic_feeds_and_two_keyword_searches():
+def test_collector_uses_domestic_sources_and_two_keyword_searches(
+    temporary_database,
+):
     async def run_test():
         collector = SourceCollector()
         definitions = []
@@ -72,21 +75,95 @@ def test_collector_uses_domestic_feeds_and_two_keyword_searches():
             await collector.close()
 
         assert {source.key for source in STATIC_SOURCES} == {
+            "baidu-hot",
+            "toutiao-hot",
             "ithome",
             "sspai",
             "infoq-cn",
             "oschina-news",
+            "ruanyifeng",
         }
         assert DOMESTIC_SOURCE_KEYS == {source.key for source in STATIC_SOURCES}
-        assert len(definitions) == 6
+        assert len(definitions) == 9
         keyword_sources = [source for source in definitions if source.key.endswith("-7")]
         assert {source.name.split(" · ")[0] for source in keyword_sources} == {
             "Google News RSS",
             "Bing News RSS",
         }
         assert all("AI+%E7%BC%96%E7%A8%8B" in source.url for source in keyword_sources)
+        assert {
+            source.key: source.poll_interval_minutes
+            for source in definitions
+            if source.key in {"baidu-hot", "ithome", "google-news-rss-7"}
+        } == {"baidu-hot": 15, "ithome": 60, "google-news-rss-7": 30}
 
     asyncio.run(run_test())
+
+
+def test_baidu_hotlist_parser_extracts_unique_ranked_entries():
+    definition = SourceDefinition(
+        "baidu-hot",
+        "百度热搜",
+        "https://top.baidu.com/api/board?platform=wise&tab=realtime",
+        "baidu_json",
+    )
+    payload = {
+        "success": True,
+        "data": {
+            "cards": [
+                {
+                    "content": [
+                        [
+                            {
+                                "word": "AI模型更新",
+                                "url": "https://m.baidu.com/s?word=AI%E6%A8%A1%E5%9E%8B",
+                                "isTop": True,
+                            },
+                            {
+                                "word": "AI模型更新",
+                                "url": "https://m.baidu.com/s?word=AI%E6%A8%A1%E5%9E%8B",
+                            },
+                        ]
+                    ]
+                }
+            ]
+        },
+    }
+
+    items = SourceCollector._parse_baidu_hotlist(payload, definition)
+
+    assert len(items) == 1
+    assert items[0].title == "AI模型更新"
+    assert items[0].publisher == "百度热搜"
+    assert "第 1 位" in items[0].summary
+
+
+def test_toutiao_hotlist_parser_uses_public_result_url_and_hot_value():
+    definition = SourceDefinition(
+        "toutiao-hot",
+        "今日头条热榜",
+        "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
+        "toutiao_json",
+    )
+    items = SourceCollector._parse_toutiao_hotlist(
+        {
+            "status": "success",
+            "data": [
+                {
+                    "Title": "国产模型发布新版本",
+                    "Url": "https://www.toutiao.com/trending/123/",
+                    "HotValue": "12345",
+                },
+                {"Title": "无链接条目", "Url": ""},
+            ],
+        },
+        definition,
+    )
+
+    assert len(items) == 1
+    assert items[0].title == "国产模型发布新版本"
+    assert items[0].url == "https://www.toutiao.com/trending/123"
+    assert "12345" in items[0].summary
 
 
 def test_candidate_groups_match_domestic_keywords_and_keep_search_results():
@@ -171,6 +248,161 @@ def test_robots_disallow_prevents_page_request():
             await collector.close()
 
     asyncio.run(run_test())
+
+
+def test_source_health_marks_failure_after_three_attempts_and_recovers(
+    temporary_database,
+):
+    for _ in range(2):
+        database.record_source_health(
+            "fixture",
+            "Fixture",
+            succeeded=False,
+            error="temporary failure",
+            poll_interval_minutes=15,
+        )
+    health = database.list_source_health()[0]
+    assert health["status"] == "retrying"
+    assert health["consecutive_failures"] == 2
+    assert health["last_success_at"] is None
+
+    database.record_source_health(
+        "fixture",
+        "Fixture",
+        succeeded=False,
+        error="still failing",
+        poll_interval_minutes=15,
+    )
+    health = database.list_source_health()[0]
+    assert health["status"] == "error"
+    assert health["consecutive_failures"] == 3
+
+    database.record_source_health(
+        "fixture",
+        "Fixture",
+        succeeded=True,
+        item_count=7,
+        poll_interval_minutes=15,
+    )
+    health = database.list_source_health()[0]
+    assert health["status"] == "ok"
+    assert health["consecutive_failures"] == 0
+    assert health["item_count"] == 7
+    assert health["last_success_at"]
+
+
+def test_source_retry_backoff_is_independent_and_capped():
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    definition = SourceDefinition(
+        "fixture",
+        "Fixture",
+        "https://example.com/feed",
+        "feed",
+        poll_interval_minutes=15,
+    )
+    health = {
+        "last_attempt_at": (now - timedelta(minutes=29)).isoformat(),
+        "consecutive_failures": 1,
+    }
+
+    assert not SourceCollector._is_due(definition, health, now)
+    health["last_attempt_at"] = (now - timedelta(minutes=30)).isoformat()
+    assert SourceCollector._is_due(definition, health, now)
+    health["consecutive_failures"] = 20
+    health["last_attempt_at"] = (now - timedelta(hours=5, minutes=59)).isoformat()
+    assert not SourceCollector._is_due(definition, health, now)
+    health["last_attempt_at"] = (now - timedelta(hours=6)).isoformat()
+    assert SourceCollector._is_due(definition, health, now)
+
+
+def test_source_retries_transient_network_failure(monkeypatch: pytest.MonkeyPatch):
+    async def run_test():
+        collector = SourceCollector()
+        calls = 0
+
+        async def get_public_url(_url):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise httpx.ReadTimeout("temporary timeout")
+            return httpx.Response(
+                200,
+                text="""<rss version="2.0"><channel><item>
+                  <title>Recovered feed item</title>
+                  <link>https://example.com/recovered</link>
+                </item></channel></rss>""",
+            )
+
+        monkeypatch.setattr(collector, "_get_public_url", get_public_url)
+        try:
+            result = await collector._collect_definition(
+                SourceDefinition(
+                    "fixture",
+                    "Fixture",
+                    "https://example.com/feed",
+                    "feed",
+                    retry_base_seconds=0,
+                )
+            )
+        finally:
+            await collector.close()
+
+        assert calls == 2
+        assert not result.error
+        assert result.items[0].title == "Recovered feed item"
+
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    asyncio.run(run_test())
+
+
+def test_story_upsert_deduplicates_normalized_titles_and_merges_sources(
+    temporary_database,
+):
+    base = {
+        "summary": "The release is now available.",
+        "published_at": "2026-12-13T10:00:00+00:00",
+        "relevance_score": 0.8,
+        "confidence_score": 0.75,
+        "evidence_status": "unverified",
+        "assessment_reason": "Single source.",
+        "matched_queries": ["AI"],
+    }
+    story_id, _, is_new = database.upsert_story(
+        unique_key="https://first.example/story",
+        title="AI：新 模型 4.0",
+        url="https://first.example/story",
+        source_names=["Source A"],
+        publisher_names=["Publisher A"],
+        evidence_urls=["https://first.example/story"],
+        **base,
+    )
+    duplicate_id, already_notified, duplicate_is_new = database.upsert_story(
+        unique_key="https://second.example/story",
+        title="AI 新模型 4-0",
+        url="https://second.example/story",
+        source_names=["Source B"],
+        publisher_names=["Publisher B"],
+        evidence_urls=["https://second.example/story"],
+        **base,
+    )
+
+    stories = database.list_stories()
+    assert is_new is True
+    assert duplicate_id == story_id
+    assert already_notified is False
+    assert duplicate_is_new is False
+    assert len(stories) == 1
+    assert stories[0]["source_names"] == ["Source A", "Source B"]
+    assert stories[0]["evidence_urls"] == [
+        "https://first.example/story",
+        "https://second.example/story",
+    ]
+    assert database.unread_browser_notification_count() == 1
 
 
 def test_siliconflow_demotes_uncorroborated_model_claim(monkeypatch: pytest.MonkeyPatch):
@@ -374,7 +606,7 @@ def test_scan_sends_a_qualifying_email_only_once(
         database.set_email_recipient("reader@example.com")
         sent: list[tuple[str, dict[str, object]]] = []
 
-        async def collect(_monitors):
+        async def collect(_monitors, *, force=False):
             return [
                 SourceResult(
                     "google-news-rss-1",
@@ -499,11 +731,16 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
             assert overview.json()["siliconflow_configured"] is False
             assert overview.json()["smtp_configured"] is False
             sources = overview.json()["sources"]
-            assert {source["source_key"] for source in sources[:4]} == {
+            assert {
+                source["source_key"] for source in sources
+            } >= {
+                "baidu-hot",
+                "toutiao-hot",
                 "ithome",
                 "sspai",
                 "infoq-cn",
                 "oschina-news",
+                "ruanyifeng",
             }
             assert all(source["status"] == "pending" for source in sources)
             assert "SILICONFLOW_API_KEY" in (await client.get("/static/app.js")).text
