@@ -1,0 +1,13 @@
+{
+	"mcpServers": {
+		"my-mcp-server-72e204a6": {
+			"url": "https://mcp.context7.com/mcp",
+			"type": "http"
+		},
+		"my-mcp-server-7a946ff8": {
+			"url": "https://mcp.firecrawl.dev/v2/mcp",
+			"type": "http",
+			"header":{"Authorization":"Bearer ${env:FIRECRAWL_API_KEY}"}
+		}
+	}
+}
