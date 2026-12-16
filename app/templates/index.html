@@ -147,13 +147,136 @@
                 <kbd>/</kbd>
               </label>
             </div>
-            <div class="feed-toolbar">
-              <div class="feed-tabs" role="group" aria-label="按证据筛选">
-                <button class="feed-tab active" data-filter="all" type="button">全部 <span id="story-count">0</span></button>
-                <button class="feed-tab" data-filter="verified" type="button">有佐证</button>
-                <button class="feed-tab" data-filter="review" type="button">待核验</button>
+            <div class="feed-toolbar" id="feed-controls">
+              <div class="feed-toolbar-top">
+                <div class="feed-tabs" role="group" aria-label="按证据快速筛选">
+                  <button class="feed-tab active" data-filter="all" type="button">全部 <span id="story-count">0</span></button>
+                  <button class="feed-tab" data-filter="verified" type="button">有佐证</button>
+                  <button class="feed-tab" data-filter="review" type="button">待核验</button>
+                </div>
+                <label class="feed-control">
+                  <span>排序</span>
+                  <select id="story-sort" aria-label="热点排序">
+                    <option value="published_at:desc">发布时间 · 最新</option>
+                    <option value="published_at:asc">发布时间 · 最早</option>
+                    <option value="relevance_score:desc">相关度 · 高到低</option>
+                    <option value="relevance_score:asc">相关度 · 低到高</option>
+                    <option value="source_count:desc">来源数 · 多到少</option>
+                    <option value="source_count:asc">来源数 · 少到多</option>
+                    <option value="evidence_status:asc">证据等级 · 强到弱</option>
+                    <option value="evidence_status:desc">证据等级 · 弱到强</option>
+                    <option value="popularity:desc">热榜热度 · 高到低</option>
+                  </select>
+                </label>
               </div>
-              <span class="feed-sort">按新鲜度排序 <span aria-hidden="true">↓</span></span>
+              <div class="feed-filter-row">
+                <label class="feed-control">
+                  <span>证据</span>
+                  <select id="story-evidence" aria-label="证据状态">
+                    <option value="">全部状态</option>
+                    <option value="primary_confirmed">官方一手</option>
+                    <option value="corroborated">多源佐证</option>
+                    <option value="unverified">单源待核验</option>
+                    <option value="suspicious">存疑</option>
+                    <option value="needs_review">待核验</option>
+                  </select>
+                </label>
+                <label class="feed-control">
+                  <span>监控项</span>
+                  <select id="story-monitor" aria-label="匹配监控项">
+                    <option value="">全部监控项</option>
+                  </select>
+                </label>
+                <label class="feed-control">
+                  <span>来源</span>
+                  <select id="story-publisher" aria-label="信息源或发布方">
+                    <option value="">全部来源</option>
+                  </select>
+                </label>
+                <label class="feed-control">
+                  <span>时间</span>
+                  <select id="story-time-range" aria-label="热点时间范围">
+                    <option value="all">不限</option>
+                    <option value="24h">最近 24 小时</option>
+                    <option value="7d">最近 7 天</option>
+                    <option value="30d">最近 30 天</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                </label>
+                <details class="advanced-filters">
+                  <summary>高级筛选</summary>
+                  <div class="advanced-filter-grid">
+                    <label class="feed-control">
+                      <span>时间依据</span>
+                      <select id="story-date-basis">
+                        <option value="published">发布时间</option>
+                        <option value="discovered">首次发现时间</option>
+                      </select>
+                    </label>
+                    <div class="date-range-fields" id="custom-date-range" hidden>
+                      <label class="feed-control">
+                        <span>开始日期</span>
+                        <input id="story-date-from" type="date">
+                      </label>
+                      <label class="feed-control">
+                        <span>结束日期</span>
+                        <input id="story-date-to" type="date">
+                      </label>
+                    </div>
+                    <label class="feed-control">
+                      <span>通知已读</span>
+                      <select id="story-read-status">
+                        <option value="all">全部</option>
+                        <option value="unread">未读</option>
+                        <option value="read">已读</option>
+                      </select>
+                    </label>
+                    <label class="feed-control">
+                      <span>最低相关度 (%)</span>
+                      <input id="story-min-relevance" type="number" min="0" max="100" step="5" value="0">
+                    </label>
+                    <label class="feed-control">
+                      <span>最低置信度 (%)</span>
+                      <input id="story-min-confidence" type="number" min="0" max="100" step="5" value="0">
+                    </label>
+                    <label class="feed-control">
+                      <span>来源佐证</span>
+                      <select id="story-corroboration">
+                        <option value="all">不限</option>
+                        <option value="primary">仅官方一手</option>
+                        <option value="multiple">多个发布方</option>
+                        <option value="single">单一发布方</option>
+                      </select>
+                    </label>
+                    <label class="feed-control">
+                      <span>邮件状态</span>
+                      <select id="story-email-status">
+                        <option value="all">全部</option>
+                        <option value="sent">已发送</option>
+                        <option value="unsent">未发送</option>
+                      </select>
+                    </label>
+                    <label class="feed-control">
+                      <span>热榜来源</span>
+                      <select id="story-hotlist-source">
+                        <option value="">不限定</option>
+                        <option value="baidu-hot">百度热搜</option>
+                        <option value="toutiao-hot">今日头条热榜</option>
+                      </select>
+                    </label>
+                    <label class="feed-control">
+                      <span>最高名次</span>
+                      <input id="story-rank-max" type="number" min="1" max="1000" placeholder="如 10">
+                    </label>
+                    <label class="feed-control">
+                      <span>最低头条热度</span>
+                      <input id="story-hot-value-min" type="number" min="0" step="1" placeholder="热度值">
+                    </label>
+                  </div>
+                </details>
+                <button class="filter-reset" id="story-filter-reset" type="button">重置</button>
+              </div>
+              <p class="filter-hint" id="story-filter-hint" aria-live="polite"></p>
             </div>
             <div class="stories" id="stories">
               <div class="empty-state">
@@ -163,6 +286,13 @@
                 <a href="#watchlist">先添加一个监控主题 <span aria-hidden="true">↗</span></a>
               </div>
             </div>
+            <nav class="story-pagination" id="story-pagination" aria-label="热点列表分页" hidden>
+              <span id="story-page-info"></span>
+              <div>
+                <button id="story-prev" type="button">上一页</button>
+                <button id="story-next" type="button">下一页</button>
+              </div>
+            </nav>
             <p class="feed-footnote"><span class="footnote-star">✳</span> AI 评估会标明证据强弱；单一来源不等同于事实核验。</p>
           </section>
 
@@ -226,6 +356,6 @@
     </main>
   </div>
   <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
-  <script src="/static/app.js?v=3" defer></script>
+  <script src="/static/app.js?v=4" defer></script>
 </body>
 </html>

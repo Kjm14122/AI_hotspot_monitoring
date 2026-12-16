@@ -12,12 +12,13 @@ from app.config import settings
 from app.notifier import EmailNotConfigured, send_story_email
 from app.siliconflow import SiliconFlowError, assess_candidates
 from app.sources import (
-    DOMESTIC_SOURCE_KEYS,
+    STATIC_SOURCE_KEYS,
     SourceCollector,
     SourceItem,
     SourceResult,
-    normalized_title,
+    is_fresh,
 )
+from app.database import matches_query, normalized_title
 
 logger = logging.getLogger(__name__)
 MAX_CANDIDATES_PER_MONITOR = 18
@@ -132,6 +133,25 @@ class HotspotScanner:
                                 dict.fromkeys(str(item["url"]) for item in evidence)
                             ),
                             "matched_queries": [query],
+                            "source_popularity": [
+                                {
+                                    "source_key": str(item["source_key"]),
+                                    "source_name": str(item["source_name"]),
+                                    **(
+                                        {"rank": int(item["hotlist_rank"])}
+                                        if item["hotlist_rank"] is not None
+                                        else {}
+                                    ),
+                                    **(
+                                        {"hot_value": float(item["hot_value"])}
+                                        if item["hot_value"] is not None
+                                        else {}
+                                    ),
+                                }
+                                for item in evidence
+                                if item["hotlist_rank"] is not None
+                                or item["hot_value"] is not None
+                            ],
                         }
                         story_id, already_notified, _ = database.upsert_story(
                             unique_key=first["unique_key"],
@@ -181,19 +201,18 @@ class HotspotScanner:
         results: list[SourceResult],
     ) -> list[list[SourceItem]]:
         groups: dict[str, list[SourceItem]] = defaultdict(list)
-        normalized_query = normalized_title(query)
         for result in results:
             if result.error:
                 continue
-            is_domestic = result.source_key in DOMESTIC_SOURCE_KEYS
+            is_static = result.source_key in STATIC_SOURCE_KEYS
             monitor_suffix = result.source_key.rsplit("-", 1)[-1]
-            if not (is_domestic or monitor_suffix == str(monitor_id)):
+            if not (is_static or monitor_suffix == str(monitor_id)):
                 continue
             for item in result.items:
-                if is_domestic and (
-                    not normalized_query
-                    or normalized_query
-                    not in normalized_title(f"{item.title} {item.summary}")
+                if item.published_at and not is_fresh(item.published_at):
+                    continue
+                if is_static and not matches_query(
+                    query, f"{item.title} {item.summary}"
                 ):
                     continue
                 title_key = normalized_title(item.title)
@@ -216,12 +235,15 @@ class HotspotScanner:
     ) -> dict[str, Any]:
         evidence = [
             {
+                "source_key": item.source_key,
                 "source_name": item.source_name,
                 "publisher": item.publisher,
                 "url": item.url,
                 "excerpt": item.summary[:1200],
                 "is_primary": item.is_primary,
                 "unique_key": item.url,
+                "hotlist_rank": item.hotlist_rank,
+                "hot_value": item.hot_value,
             }
             for item in items
         ]

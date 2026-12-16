@@ -1,9 +1,9 @@
 const state = {
   overview: null,
   storyFilter: "all",
-  search: "",
-  loading: false,
   notificationIds: null,
+  page: 1,
+  requestSequence: 0,
 };
 
 const byId = (id) => document.getElementById(id);
@@ -111,28 +111,26 @@ function renderMonitors(monitors) {
     : '<p class="monitor-empty">还没有监控主题。</p>';
 }
 
-function renderStories(stories) {
-  const verifiedCount = stories.filter((story) =>
-    ["primary_confirmed", "corroborated"].includes(story.evidence_status),
-  ).length;
-  byId("metric-verified").textContent = String(verifiedCount).padStart(2, "0");
-  byId("story-count").textContent = String(stories.length);
-  byId("nav-story-count").textContent = String(stories.length);
+function renderStories(stories, data) {
+  const counts = data.story_counts || { total: data.story_total, verified: 0 };
+  byId("metric-verified").textContent = String(counts.verified || 0).padStart(2, "0");
+  byId("story-count").textContent = String(data.story_total || 0);
+  byId("nav-story-count").textContent = String(counts.total || 0);
 
-  const matching = stories.filter((story) => {
-    const verified = ["primary_confirmed", "corroborated"].includes(story.evidence_status);
-    const query = [story.title, story.summary, ...(story.matched_queries || [])].join(" ").toLowerCase();
-    return (state.storyFilter === "all" || (state.storyFilter === "verified" ? verified : !verified))
-      && query.includes(state.search);
-  });
-  if (!matching.length) {
-    byId("stories").innerHTML = stories.length
-      ? '<div class="empty-state"><span class="empty-orbit" aria-hidden="true"><i></i></span><strong>没有找到匹配的发现</strong><p>调整筛选条件，或等待下一轮扫描。</p></div>'
+  if (!stories.length) {
+    const hasStories = counts.total > 0;
+    const hotlistSource = byId("story-hotlist-source").value;
+    const message = hotlistSource && hasStories
+      ? "历史记录尚未保存该榜单的热度数据；下一轮采集后即可按热度筛选或排序。"
+      : "调整筛选条件，或等待下一轮扫描。";
+    byId("stories").innerHTML = hasStories
+      ? `<div class="empty-state"><span class="empty-orbit" aria-hidden="true"><i></i></span><strong>没有找到匹配的发现</strong><p>${escapeHtml(message)}</p></div>`
       : '<div class="empty-state"><span class="empty-orbit" aria-hidden="true"><i></i></span><strong>雷达已就绪，等待第一束信号</strong><p>添加监控关键词或领域，然后点击“立即扫描”。<br>发现会附上来源与 AI 证据判断，不确定的信息会明确标记。</p><a href="#watchlist">先添加一个监控主题 <span aria-hidden="true">↗</span></a></div>';
+    renderPagination(data);
     return;
   }
 
-  byId("stories").innerHTML = matching.map((story, index) => {
+  byId("stories").innerHTML = stories.map((story, index) => {
     const [label, badge] = evidenceLabel(story.evidence_status);
     const sources = (story.evidence_urls || []).map((url, sourceIndex) => {
       const href = safeUrl(url);
@@ -143,6 +141,15 @@ function renderStories(stories) {
     const queryTags = (story.matched_queries || []).map((query) =>
       `<span class="story-tag">${escapeHtml(query)}</span>`,
     ).join("");
+    const popularity = (story.source_popularity || []).map((item) => {
+      if (item.rank != null) {
+        return `<span class="source-pill story-popularity">${escapeHtml(item.source_name)} #${escapeHtml(item.rank)}</span>`;
+      }
+      if (item.hot_value != null) {
+        return `<span class="source-pill story-popularity">${escapeHtml(item.source_name)} ${escapeHtml(item.hot_value)}</span>`;
+      }
+      return "";
+    }).join("");
     const confidence = Math.round(Number(story.confidence_score || 0) * 100);
     return `
       <article class="story-card" id="story-${story.id}" style="animation-delay:${Math.min(index, 6) * 35}ms">
@@ -156,11 +163,105 @@ function renderStories(stories) {
         <p>${escapeHtml(story.summary || "暂时没有可展示的摘要。")}</p>
         ${story.assessment_reason ? `<p class="story-reason">判断依据：${escapeHtml(story.assessment_reason)}</p>` : ""}
         <div class="story-bottom">
-          <div class="story-sources">${sources || `<a class="source-pill" href="${escapeHtml(safeUrl(story.url))}" target="_blank" rel="noopener noreferrer">查看来源 ↗</a>`}</div>
+          <div class="story-sources">${sources || `<a class="source-pill" href="${escapeHtml(safeUrl(story.url))}" target="_blank" rel="noopener noreferrer">查看来源 ↗</a>`}${popularity}</div>
           <span class="story-confidence">AI ${confidence}%</span>
         </div>
       </article>`;
   }).join("");
+  renderPagination(data);
+}
+
+function renderPagination(data) {
+  const pagination = byId("story-pagination");
+  const pageCount = Number(data.story_page_count || 0);
+  pagination.hidden = pageCount < 2;
+  byId("story-page-info").textContent = `共 ${data.story_total || 0} 条 · 第 ${data.story_page || 1} / ${pageCount || 1} 页`;
+  byId("story-prev").disabled = Number(data.story_page || 1) <= 1;
+  byId("story-next").disabled = Number(data.story_page || 1) >= pageCount;
+}
+
+function replaceOptions(select, values, placeholder) {
+  const selected = select.value;
+  select.innerHTML = `<option value="">${escapeHtml(placeholder)}</option>`
+    + values.map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
+  select.value = values.includes(selected) ? selected : "";
+}
+
+function renderFilterOptions(data) {
+  replaceOptions(
+    byId("story-monitor"),
+    data.monitors.map((monitor) => monitor.query),
+    "全部监控项",
+  );
+  const options = [
+    ...(data.filter_options?.sources || []),
+    ...(data.filter_options?.publishers || []),
+  ];
+  replaceOptions(byId("story-publisher"), [...new Set(options)].sort(), "全部来源");
+}
+
+function updateFilterHint() {
+  const dateFrom = byId("story-date-from").value;
+  const dateTo = byId("story-date-to").value;
+  if (byId("story-time-range").value === "custom") {
+    if (!dateFrom && !dateTo) {
+      byId("story-filter-hint").textContent = "自定义时间范围至少填写开始或结束日期。";
+      return;
+    }
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      byId("story-filter-hint").textContent = "开始日期不能晚于结束日期。";
+      return;
+    }
+  }
+  const source = byId("story-hotlist-source").value;
+  const popularitySort = byId("story-sort").value.startsWith("popularity:");
+  const hint = byId("story-filter-hint");
+  if (popularitySort && !source) {
+    hint.textContent = "热度排序请先选择百度或头条榜单；不同来源不做跨榜比较。";
+    return;
+  }
+  if (source) {
+    const sourceName = source === "baidu-hot" ? "百度热搜" : source === "toutiao-hot" ? "今日头条" : "";
+    hint.textContent = sourceName
+      ? `${popularitySort ? "热度排序" : "热榜筛选"}仅针对 ${sourceName}，不跨来源比较。`
+      : "";
+    return;
+  }
+  hint.textContent = "";
+}
+
+function storyQueryParams() {
+  const [sortBy, sortDirection] = byId("story-sort").value.split(":");
+  const params = new URLSearchParams({
+    search: byId("story-filter").value.trim(),
+    page: String(state.page),
+    page_size: "20",
+    sort_by: sortBy,
+    sort_direction: sortDirection,
+    evidence_group: state.storyFilter,
+    evidence_status: byId("story-evidence").value,
+    monitor: byId("story-monitor").value,
+    publisher: byId("story-publisher").value,
+    time_range: byId("story-time-range").value,
+    date_basis: byId("story-date-basis").value,
+    read_status: byId("story-read-status").value,
+    min_relevance: String(Number(byId("story-min-relevance").value || 0) / 100),
+    min_confidence: String(Number(byId("story-min-confidence").value || 0) / 100),
+    corroboration: byId("story-corroboration").value,
+    email_status: byId("story-email-status").value,
+    hotlist_source: byId("story-hotlist-source").value,
+    rank_max: byId("story-rank-max").value,
+    hot_value_min: byId("story-hot-value-min").value,
+  });
+  if (byId("story-time-range").value === "custom") {
+    params.set("date_from", byId("story-date-from").value);
+    params.set("date_to", byId("story-date-to").value);
+    params.set("timezone_offset_minutes", String(-new Date().getTimezoneOffset()));
+  }
+  for (const [key, value] of [...params.entries()]) {
+    if (!value) params.delete(key);
+  }
+  return params;
 }
 
 function renderSources(sources) {
@@ -270,11 +371,21 @@ function renderConfig(data) {
 }
 
 async function refreshOverview() {
+  if (byId("story-time-range").value === "custom"
+    && (!byId("story-date-from").value && !byId("story-date-to").value
+      || byId("story-date-from").value && byId("story-date-to").value
+        && byId("story-date-from").value > byId("story-date-to").value)) {
+    updateFilterHint();
+    return;
+  }
+  const requestSequence = ++state.requestSequence;
   try {
-    const data = await api("/api/overview");
+    const data = await api(`/api/overview?${storyQueryParams().toString()}`);
+    if (requestSequence !== state.requestSequence) return;
     state.overview = data;
     renderMonitors(data.monitors);
-    renderStories(data.stories);
+    renderFilterOptions(data);
+    renderStories(data.stories, data);
     renderNotifications(
       data.browser_notifications,
       data.unread_notification_count,
@@ -282,10 +393,47 @@ async function refreshOverview() {
     renderSources(data.sources);
     renderScan(data.scan, data.scan_running);
     renderConfig(data);
+    updateFilterHint();
   } catch (error) {
+    if (requestSequence !== state.requestSequence) return;
     byId("sidebar-status").textContent = "连接失败";
     showToast(error.message, true);
   }
+}
+
+function resetStoryFilters() {
+  state.storyFilter = "all";
+  state.page = 1;
+  document.querySelectorAll(".feed-tab").forEach((tab) =>
+    tab.classList.toggle("active", tab.dataset.filter === "all"),
+  );
+  byId("story-filter").value = "";
+  byId("story-sort").value = "published_at:desc";
+  byId("story-evidence").value = "";
+  byId("story-monitor").value = "";
+  byId("story-publisher").value = "";
+  byId("story-time-range").value = "all";
+  byId("story-date-basis").value = "published";
+  byId("story-date-from").value = "";
+  byId("story-date-to").value = "";
+  byId("story-read-status").value = "all";
+  byId("story-min-relevance").value = "0";
+  byId("story-min-confidence").value = "0";
+  byId("story-corroboration").value = "all";
+  byId("story-email-status").value = "all";
+  byId("story-hotlist-source").value = "";
+  byId("story-rank-max").value = "";
+  byId("story-hot-value-min").value = "";
+  updateConditionalFilters();
+}
+
+function updateConditionalFilters() {
+  const timeRange = byId("story-time-range").value;
+  byId("custom-date-range").hidden = timeRange !== "custom";
+  const source = byId("story-hotlist-source").value;
+  byId("story-rank-max").disabled = source === "toutiao-hot";
+  byId("story-hot-value-min").disabled = source === "baidu-hot";
+  updateFilterHint();
 }
 
 byId("monitor-form").addEventListener("submit", async (event) => {
@@ -377,13 +525,9 @@ byId("notification-list").addEventListener("click", async (event) => {
     await api(`/api/notifications/${button.dataset.notificationId}/read`, {
       method: "PATCH",
     });
-    state.storyFilter = "all";
-    state.search = "";
-    byId("story-filter").value = "";
-    document.querySelectorAll(".feed-tab").forEach((tab) =>
-      tab.classList.toggle("active", tab.dataset.filter === "all"),
-    );
-    if (state.overview) renderStories(state.overview.stories);
+    const title = button.querySelector(".notification-title").textContent;
+    resetStoryFilters();
+    byId("story-filter").value = title;
     byId("notification-panel").hidden = true;
     byId("notification-bell").setAttribute("aria-expanded", "false");
     await refreshOverview();
@@ -415,13 +559,66 @@ document.querySelector(".feed-tabs").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-filter]");
   if (!button) return;
   state.storyFilter = button.dataset.filter;
+  state.page = 1;
   document.querySelectorAll(".feed-tab").forEach((tab) => tab.classList.toggle("active", tab === button));
-  if (state.overview) renderStories(state.overview.stories);
+  refreshOverview();
 });
 
-byId("story-filter").addEventListener("input", (event) => {
-  state.search = event.target.value.trim().toLowerCase();
-  if (state.overview) renderStories(state.overview.stories);
+let searchTimer;
+byId("story-filter").addEventListener("input", () => {
+  state.page = 1;
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(refreshOverview, 250);
+});
+
+byId("feed-controls").addEventListener("change", (event) => {
+  if (!event.target.matches("select, input")) return;
+  if (event.target.id === "story-sort" && event.target.value.startsWith("popularity:")
+    && !byId("story-hotlist-source").value) {
+    byId("story-hotlist-source").value = "baidu-hot";
+  }
+  if (event.target.id === "story-rank-max" && event.target.value
+    && !byId("story-hotlist-source").value) {
+    byId("story-hotlist-source").value = "baidu-hot";
+  }
+  if (event.target.id === "story-hot-value-min" && event.target.value
+    && !byId("story-hotlist-source").value) {
+    byId("story-hotlist-source").value = "toutiao-hot";
+  }
+  if (event.target.id === "story-hotlist-source") {
+    if (event.target.value === "baidu-hot") byId("story-hot-value-min").value = "";
+    if (event.target.value === "toutiao-hot") byId("story-rank-max").value = "";
+  }
+  updateConditionalFilters();
+  state.page = 1;
+  refreshOverview();
+});
+
+byId("feed-controls").addEventListener("input", (event) => {
+  if (!event.target.matches("input[type=number], input[type=date]")) return;
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    state.page = 1;
+    refreshOverview();
+  }, 250);
+});
+
+byId("story-filter-reset").addEventListener("click", () => {
+  resetStoryFilters();
+  refreshOverview();
+});
+
+byId("story-prev").addEventListener("click", () => {
+  if (state.page <= 1) return;
+  state.page -= 1;
+  refreshOverview();
+});
+
+byId("story-next").addEventListener("click", () => {
+  const pageCount = Number(state.overview?.story_page_count || 0);
+  if (state.page >= pageCount) return;
+  state.page += 1;
+  refreshOverview();
 });
 
 document.addEventListener("keydown", (event) => {
@@ -438,5 +635,6 @@ byId("today-stamp").textContent = new Intl.DateTimeFormat("zh-CN", {
   weekday: "short",
 }).format(new Date()).replaceAll("/", ".");
 
+updateConditionalFilters();
 refreshOverview();
 window.setInterval(refreshOverview, 10_000);

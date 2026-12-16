@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 
 from app import database, notifier, siliconflow, scanner as scanner_module
+from app.database import matches_query
 from app.main import app
 from app.scanner import HotspotScanner
 from app.sources import (
@@ -20,6 +23,7 @@ from app.sources import (
     SourceError,
     SourceItem,
     SourceResult,
+    is_fresh,
 )
 
 
@@ -57,6 +61,47 @@ def test_feed_parser_keeps_provenance_and_strips_markup():
     assert items[0].source_name == "Fixture feed"
 
 
+def test_feed_parser_parses_iso_dates_and_discards_items_older_than_72_hours():
+    now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+    xml = """<?xml version="1.0"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Fresh Codex release</title>
+        <link>https://example.com/fresh</link>
+        <pubDate>2026-12-14T12:00:00Z</pubDate>
+      </item>
+      <item>
+        <title>Old Codex release</title>
+        <link>https://example.com/old</link>
+        <pubDate>2026-12-12T11:59:59Z</pubDate>
+      </item>
+      <item>
+        <title>Undated Codex discussion</title>
+        <link>https://example.com/undated</link>
+      </item>
+    </channel></rss>"""
+    definition = SourceDefinition(
+        "fixture",
+        "Fixture",
+        "https://example.com/feed",
+        "feed",
+    )
+
+    items = SourceCollector._parse_feed(xml, definition, now=now)
+
+    assert [item.title for item in items] == [
+        "Fresh Codex release",
+        "Undated Codex discussion",
+    ]
+    assert items[0].published_at == "2026-12-14T12:00:00+00:00"
+
+
+def test_query_matching_handles_reordered_model_name_and_version_tokens():
+    assert matches_query("codex 5.3", "Introducing GPT-5.3-Codex")
+    assert matches_query("AI 编程", "最新 AI 编程工具")
+    assert not matches_query("codex 5.3", "Codex 5.2 release")
+
+
 def test_collector_uses_domestic_sources_and_two_keyword_searches(
     temporary_database,
 ):
@@ -75,6 +120,7 @@ def test_collector_uses_domestic_sources_and_two_keyword_searches(
             await collector.close()
 
         assert {source.key for source in STATIC_SOURCES} == {
+            "openai-news",
             "baidu-hot",
             "toutiao-hot",
             "ithome",
@@ -83,19 +129,34 @@ def test_collector_uses_domestic_sources_and_two_keyword_searches(
             "oschina-news",
             "ruanyifeng",
         }
-        assert DOMESTIC_SOURCE_KEYS == {source.key for source in STATIC_SOURCES}
-        assert len(definitions) == 9
+        assert DOMESTIC_SOURCE_KEYS == {
+            source.key for source in STATIC_SOURCES if source.key != "openai-news"
+        }
+        assert len(definitions) == 10
         keyword_sources = [source for source in definitions if source.key.endswith("-7")]
         assert {source.name.split(" · ")[0] for source in keyword_sources} == {
             "Google News RSS",
             "Bing News RSS",
         }
-        assert all("AI+%E7%BC%96%E7%A8%8B" in source.url for source in keyword_sources)
+        google_params = parse_qs(
+            urlsplit(next(s.url for s in keyword_sources if s.key.startswith("google-"))).query
+        )
+        bing_params = parse_qs(
+            urlsplit(next(s.url for s in keyword_sources if s.key.startswith("bing-"))).query
+        )
+        assert google_params["q"] == ["AI 编程 when:1d"]
+        assert bing_params["q"] == ["AI 编程 when:1d"]
+        assert bing_params["qft"] == ["+filterui:age-lt1440"]
         assert {
             source.key: source.poll_interval_minutes
             for source in definitions
-            if source.key in {"baidu-hot", "ithome", "google-news-rss-7"}
-        } == {"baidu-hot": 15, "ithome": 60, "google-news-rss-7": 30}
+            if source.key in {"openai-news", "baidu-hot", "ithome", "google-news-rss-7"}
+        } == {
+            "openai-news": 30,
+            "baidu-hot": 15,
+            "ithome": 60,
+            "google-news-rss-7": 30,
+        }
 
     asyncio.run(run_test())
 
@@ -136,6 +197,7 @@ def test_baidu_hotlist_parser_extracts_unique_ranked_entries():
     assert items[0].title == "AI模型更新"
     assert items[0].publisher == "百度热搜"
     assert "第 1 位" in items[0].summary
+    assert items[0].hotlist_rank == 1
 
 
 def test_toutiao_hotlist_parser_uses_public_result_url_and_hot_value():
@@ -164,6 +226,7 @@ def test_toutiao_hotlist_parser_uses_public_result_url_and_hot_value():
     assert items[0].title == "国产模型发布新版本"
     assert items[0].url == "https://www.toutiao.com/trending/123"
     assert "12345" in items[0].summary
+    assert items[0].hot_value == 12345
 
 
 def test_candidate_groups_match_domestic_keywords_and_keep_search_results():
@@ -211,6 +274,35 @@ def test_candidate_groups_match_domestic_keywords_and_keep_search_results():
         "https://ithome.example/match",
         "https://news.example/release",
     }
+
+
+def test_candidate_groups_match_codex_version_on_official_feed():
+    official = SourceItem(
+        "openai-news",
+        "OpenAI News",
+        "Introducing GPT-5.3-Codex",
+        "https://openai.com/index/introducing-gpt-5-3-codex/",
+        "GPT-5.3-Codex is a new coding model.",
+        "2026-12-15T10:00:00+00:00",
+        "OpenAI",
+        True,
+    )
+
+    groups = HotspotScanner._candidate_groups(
+        7,
+        "codex 5.3",
+        [SourceResult("openai-news", "OpenAI News", [official])],
+    )
+
+    assert len(groups) == 1
+    assert groups[0][0].title == "Introducing GPT-5.3-Codex"
+
+
+def test_freshness_filter_keeps_undated_items_and_discards_stale_publication():
+    now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+
+    assert is_fresh("2026-12-12T12:00:00+00:00", now=now)
+    assert not is_fresh("2026-12-12T11:59:59+00:00", now=now)
 
 
 def test_remove_source_states_clears_only_retired_sources(temporary_database):
@@ -403,6 +495,193 @@ def test_story_upsert_deduplicates_normalized_titles_and_merges_sources(
         "https://second.example/story",
     ]
     assert database.unread_browser_notification_count() == 1
+
+
+def test_story_search_filters_sorts_and_paginates(temporary_database):
+    base = {
+        "summary": "A concise update.",
+        "url": "https://example.com/story",
+        "relevance_score": 0.8,
+        "confidence_score": 0.75,
+        "evidence_status": "corroborated",
+        "assessment_reason": "Two independent reports.",
+        "source_names": ["News"],
+        "publisher_names": ["Publisher A", "Publisher B"],
+        "evidence_urls": ["https://example.com/story"],
+        "matched_queries": ["AI"],
+    }
+    older_id, _, _ = database.upsert_story(
+        unique_key="https://example.com/older",
+        title="GPT older release",
+        published_at="2026-12-10T10:00:00+00:00",
+        source_popularity=[
+            {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 3},
+            {
+                "source_key": "toutiao-hot",
+                "source_name": "今日头条热榜",
+                "hot_value": 900,
+            },
+        ],
+        **{**base, "url": "https://example.com/older"},
+    )
+    newer_id, _, _ = database.upsert_story(
+        unique_key="https://example.com/newer",
+        title="GPT newer release",
+        published_at="2026-12-14T10:00:00+00:00",
+        relevance_score=0.95,
+        evidence_status="unverified",
+        source_names=["今日头条热榜"],
+        publisher_names=["Publisher C"],
+        matched_queries=["AI"],
+        evidence_urls=["https://example.com/newer"],
+        source_popularity=[
+            {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 1},
+            {
+                "source_key": "toutiao-hot",
+                "source_name": "今日头条热榜",
+                "hot_value": 2000,
+            },
+        ],
+        assessment_reason="One report.",
+        summary="A newer update.",
+        url="https://example.com/newer",
+        confidence_score=0.9,
+    )
+    older_notification = next(
+        notification
+        for notification in database.list_browser_notifications()
+        if notification["story_id"] == older_id
+    )
+    database.mark_browser_notification_read(older_notification["id"])
+    database.mark_story_notified(older_id)
+
+    stories, total = database.search_stories(
+        {
+            "search": "gpt",
+            "sort_by": "published_at",
+            "sort_direction": "desc",
+        },
+        limit=1,
+        offset=0,
+    )
+    assert total == 2
+    assert [story["id"] for story in stories] == [newer_id]
+    assert stories[0]["is_read"] is False
+
+    read_and_emailed, read_total = database.search_stories(
+        {
+            "read_status": "read",
+            "email_status": "sent",
+            "sort_by": "published_at",
+            "sort_direction": "desc",
+        },
+        limit=10,
+        offset=0,
+    )
+    assert read_total == 1
+    assert read_and_emailed[0]["id"] == older_id
+
+    high_confidence, confidence_total = database.search_stories(
+        {
+            "min_confidence": 0.8,
+            "date_basis": "published",
+            "date_after": "2026-12-12T00:00:00+00:00",
+            "sort_by": "published_at",
+            "sort_direction": "desc",
+        },
+        limit=10,
+        offset=0,
+    )
+    assert confidence_total == 1
+    assert high_confidence[0]["id"] == newer_id
+
+    multiple_publishers, filtered_total = database.search_stories(
+        {
+            "corroboration": "multiple",
+            "evidence_group": "all",
+            "sort_by": "relevance_score",
+            "sort_direction": "desc",
+        },
+        limit=10,
+        offset=0,
+    )
+    assert filtered_total == 1
+    assert multiple_publishers[0]["id"] == older_id
+
+    hotlist, hotlist_total = database.search_stories(
+        {
+            "hotlist_source": "baidu-hot",
+            "sort_by": "popularity",
+            "sort_direction": "desc",
+        },
+        limit=10,
+        offset=0,
+    )
+    assert hotlist_total == 2
+    assert [story["id"] for story in hotlist] == [newer_id, older_id]
+    assert hotlist[0]["source_popularity"][0]["rank"] == 1
+
+    rank_filtered, rank_total = database.search_stories(
+        {
+            "hotlist_source": "baidu-hot",
+            "rank_max": 1,
+            "sort_by": "published_at",
+            "sort_direction": "desc",
+        },
+        limit=10,
+        offset=0,
+    )
+    assert rank_total == 1
+    assert rank_filtered[0]["id"] == newer_id
+
+    toutiao_hotlist, toutiao_total = database.search_stories(
+        {
+            "hotlist_source": "toutiao-hot",
+            "hot_value_min": 1500,
+            "sort_by": "popularity",
+            "sort_direction": "desc",
+        },
+        limit=10,
+        offset=0,
+    )
+    assert toutiao_total == 1
+    assert toutiao_hotlist[0]["id"] == newer_id
+
+
+def test_story_popularity_is_merged_by_source_key(temporary_database):
+    story = {
+        "unique_key": "https://example.com/ai-update",
+        "title": "AI update",
+        "url": "https://example.com/ai-update",
+        "summary": "Update.",
+        "published_at": None,
+        "relevance_score": 0.8,
+        "confidence_score": 0.7,
+        "evidence_status": "unverified",
+        "assessment_reason": "Single source.",
+        "source_names": ["Baidu"],
+        "publisher_names": ["Publisher"],
+        "evidence_urls": ["https://example.com/ai-update"],
+        "matched_queries": ["AI"],
+    }
+    database.upsert_story(
+        **story,
+        source_popularity=[
+            {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 4}
+        ],
+    )
+    database.upsert_story(
+        **story,
+        source_popularity=[
+            {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 2},
+            {"source_key": "toutiao-hot", "source_name": "今日头条热榜", "hot_value": 900},
+        ],
+    )
+
+    stored = database.list_stories()[0]["source_popularity"]
+    by_source = {item["source_key"]: item for item in stored}
+    assert by_source["baidu-hot"]["rank"] == 2
+    assert by_source["toutiao-hot"]["hot_value"] == 900
 
 
 def test_siliconflow_demotes_uncorroborated_model_claim(monkeypatch: pytest.MonkeyPatch):
@@ -760,6 +1039,40 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
                 evidence_urls=["https://example.com/api-notification-test"],
                 matched_queries=["test"],
             )
+            invalid_popularity = await client.get(
+                "/api/overview",
+                params={"sort_by": "popularity"},
+            )
+            assert invalid_popularity.status_code == 422
+            incomplete_custom_range = await client.get(
+                "/api/overview",
+                params={"time_range": "custom"},
+            )
+            assert incomplete_custom_range.status_code == 422
+            reversed_custom_range = await client.get(
+                "/api/overview",
+                params={
+                    "time_range": "custom",
+                    "date_from": "2026-12-15",
+                    "date_to": "2026-12-14",
+                },
+            )
+            assert reversed_custom_range.status_code == 422
+
+            paginated = await client.get(
+                "/api/overview",
+                params={
+                    "search": "API notification",
+                    "sort_by": "relevance_score",
+                    "page": 1,
+                    "page_size": 1,
+                },
+            )
+            assert paginated.status_code == 200
+            assert paginated.json()["story_total"] == 1
+            assert paginated.json()["story_page_count"] == 1
+            assert len(paginated.json()["stories"]) == 1
+
             notifications = await client.get("/api/overview")
             notification = notifications.json()["browser_notifications"][0]
             assert notification["story_id"] == story_id

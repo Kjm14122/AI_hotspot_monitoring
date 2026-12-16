@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import feedparser
@@ -15,12 +16,13 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app import database
-from app.database import normalized_title
+from app.database import matches_query
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 MIN_HOST_DELAY_SECONDS = 10.0
 MAX_FEED_ENTRIES = 35
+MAX_PUBLISHED_AGE_HOURS = 72
 
 
 class SourceError(RuntimeError):
@@ -41,6 +43,8 @@ class SourceItem:
     published_at: str | None
     publisher: str
     is_primary: bool
+    hotlist_rank: int | None = None
+    hot_value: float | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,14 @@ class SourceDefinition:
 
 
 STATIC_SOURCES = (
+    SourceDefinition(
+        "openai-news",
+        "OpenAI News",
+        "https://openai.com/news/rss.xml",
+        "feed",
+        True,
+        poll_interval_minutes=30,
+    ),
     SourceDefinition(
         "baidu-hot",
         "百度热搜",
@@ -110,9 +122,12 @@ STATIC_SOURCES = (
         "feed",
     ),
 )
-DOMESTIC_SOURCE_KEYS = frozenset(source.key for source in STATIC_SOURCES)
 RETIRED_SOURCE_KEYS = frozenset(
-    {"openai-news", "deepmind-blog", "nvidia-cn-news", "jiqizhixin", "github-trending"}
+    {"deepmind-blog", "nvidia-cn-news", "jiqizhixin", "github-trending"}
+)
+STATIC_SOURCE_KEYS = frozenset(source.key for source in STATIC_SOURCES)
+DOMESTIC_SOURCE_KEYS = frozenset(
+    source.key for source in STATIC_SOURCES if source.key != "openai-news"
 )
 
 
@@ -146,21 +161,32 @@ class SourceCollector:
         for monitor in monitors[:8]:
             monitor_id = int(monitor["id"])
             query = str(monitor["query"])
-            for name, template in (
+            for name, base_url, params in (
                 (
                     "Google News RSS",
-                    "https://news.google.com/rss/search?q={query}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans",
+                    "https://news.google.com/rss/search",
+                    {
+                        "q": f"{query} when:1d",
+                        "hl": "zh-CN",
+                        "gl": "CN",
+                        "ceid": "CN:zh-Hans",
+                    },
                 ),
                 (
                     "Bing News RSS",
-                    "https://www.bing.com/news/search?q={query}&format=RSS",
+                    "https://www.bing.com/news/search",
+                    {
+                        "q": f"{query} when:1d",
+                        "qft": "+filterui:age-lt1440",
+                        "format": "RSS",
+                    },
                 ),
             ):
                 key = f"{name.lower().replace(' ', '-')}-{monitor_id}"
                 definition = SourceDefinition(
                     key=key,
                     name=f"{name} · {query}",
-                    url=template.format(query=quote_plus(query)),
+                    url=f"{base_url}?{urlencode(params)}",
                     kind="feed",
                     poll_interval_minutes=30,
                 )
@@ -314,13 +340,18 @@ class SourceCollector:
         return await self._client.get(url)
 
     @staticmethod
-    def _parse_feed(xml: str, definition: SourceDefinition) -> list[SourceItem]:
+    def _parse_feed(
+        xml: str,
+        definition: SourceDefinition,
+        *,
+        now: datetime | None = None,
+    ) -> list[SourceItem]:
         parsed = feedparser.parse(xml)
         if parsed.bozo and not parsed.entries:
             raise SourceError("Feed response could not be parsed")
 
         items: list[SourceItem] = []
-        for entry in parsed.entries[:MAX_FEED_ENTRIES]:
+        for entry in parsed.entries:
             title = re.sub(r"\s+", " ", str(entry.get("title", ""))).strip()
             link = str(entry.get("link", "")).strip()
             if not title or not link:
@@ -328,7 +359,11 @@ class SourceCollector:
             source_meta = entry.get("source", {})
             publisher = str(source_meta.get("title", "")).strip() or definition.name
             published = entry.get("published") or entry.get("updated")
-            published_at = SourceCollector._parse_date(str(published)) if published else None
+            published_at = (
+                SourceCollector._parse_date(str(published)) if published else None
+            )
+            if published_at and not is_fresh(published_at, now=now):
+                continue
             summary = BeautifulSoup(
                 str(entry.get("summary", "")), "html.parser"
             ).get_text(" ", strip=True)
@@ -344,6 +379,8 @@ class SourceCollector:
                     is_primary=definition.is_primary,
                 )
             )
+            if len(items) >= MAX_FEED_ENTRIES:
+                break
         return items
 
     @staticmethod
@@ -368,16 +405,18 @@ class SourceCollector:
                     canonical_url = SourceCollector._canonical_url(url)
                     if canonical_url not in seen:
                         seen.add(canonical_url)
+                        rank = len(items) + 1
                         items.append(
                             SourceItem(
                                 source_key=definition.key,
                                 source_name=definition.name,
                                 title=title[:400],
                                 url=canonical_url,
-                                summary=f"百度实时热搜第 {len(items) + 1} 位。",
+                                summary=f"百度实时热搜第 {rank} 位。",
                                 published_at=None,
                                 publisher=definition.name,
                                 is_primary=False,
+                                hotlist_rank=rank,
                             )
                         )
                 for child in value.values():
@@ -410,6 +449,13 @@ class SourceCollector:
             url = str(entry.get("Url", "")).strip()
             if not title or urlsplit(url).scheme != "https":
                 continue
+            raw_hot_value = str(entry.get("HotValue", "")).replace(",", "").strip()
+            try:
+                hot_value = float(raw_hot_value)
+            except ValueError:
+                hot_value = None
+            if hot_value is not None and not math.isfinite(hot_value):
+                hot_value = None
             items.append(
                 SourceItem(
                     source_key=definition.key,
@@ -420,6 +466,7 @@ class SourceCollector:
                     published_at=None,
                     publisher=definition.name,
                     is_primary=False,
+                    hot_value=hot_value,
                 )
             )
         if not items:
@@ -467,7 +514,10 @@ class SourceCollector:
         try:
             parsed = parsedate_to_datetime(value)
         except (TypeError, ValueError, OverflowError):
-            return None
+            try:
+                parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            except (TypeError, ValueError, OverflowError):
+                return None
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc).isoformat(timespec="seconds")
@@ -496,3 +546,23 @@ def publisher_domain(publisher: str, url: str) -> str:
     if hostname in {"news.google.com", "www.bing.com"}:
         return re.sub(r"\s+", " ", publisher.strip().lower())
     return hostname.removeprefix("www.")
+
+
+def is_fresh(
+    published_at: str,
+    *,
+    now: datetime | None = None,
+    max_age_hours: int = MAX_PUBLISHED_AGE_HOURS,
+) -> bool:
+    try:
+        published = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return published.astimezone(timezone.utc) >= current.astimezone(
+        timezone.utc
+    ) - timedelta(hours=max_age_hours)

@@ -19,6 +19,27 @@ def normalized_title(title: str) -> str:
     return re.sub(r"[\W_]+", "", title.casefold(), flags=re.UNICODE)
 
 
+def matches_query(query: str, text: str) -> bool:
+    normalized_query = normalized_title(query)
+    normalized_text = normalized_title(text)
+    if not normalized_query or not normalized_text:
+        return False
+    if normalized_query in normalized_text:
+        return True
+
+    query_tokens = re.findall(r"[a-z]+|\d+|[^\W\d_]+", query.casefold())
+    text_tokens = re.findall(r"[a-z]+|\d+|[^\W\d_]+", text.casefold())
+    return bool(query_tokens) and all(
+        any(
+            token == query_token
+            if query_token.isascii()
+            else query_token in token
+            for token in text_tokens
+        )
+        for query_token in query_tokens
+    )
+
+
 @contextmanager
 def connection() -> Iterator[sqlite3.Connection]:
     settings.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,6 +87,7 @@ def initialize_database() -> None:
                 publisher_names TEXT NOT NULL DEFAULT '[]',
                 evidence_urls TEXT NOT NULL DEFAULT '[]',
                 matched_queries TEXT NOT NULL DEFAULT '[]',
+                source_popularity TEXT NOT NULL DEFAULT '[]',
                 notified_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_stories_first_seen
@@ -123,6 +145,10 @@ def initialize_database() -> None:
         if "title_normalized" not in story_columns:
             conn.execute(
                 "ALTER TABLE stories ADD COLUMN title_normalized TEXT NOT NULL DEFAULT ''"
+            )
+        if "source_popularity" not in story_columns:
+            conn.execute(
+                "ALTER TABLE stories ADD COLUMN source_popularity TEXT NOT NULL DEFAULT '[]'"
             )
         rows = conn.execute(
             "SELECT id, title FROM stories WHERE title_normalized = ''"
@@ -205,7 +231,7 @@ def list_stories(limit: int = 60) -> list[dict[str, Any]]:
             SELECT id, unique_key, title, url, summary, published_at, first_seen_at,
                    relevance_score, confidence_score, evidence_status,
                    assessment_reason, source_names, publisher_names, evidence_urls,
-                   matched_queries, notified_at
+                   matched_queries, source_popularity, notified_at
             FROM stories
             ORDER BY first_seen_at DESC
             LIMIT ?
@@ -214,9 +240,261 @@ def list_stories(limit: int = 60) -> list[dict[str, Any]]:
         ).fetchall()
     stories = _dict_rows(rows)
     for story in stories:
-        for field in ("source_names", "publisher_names", "evidence_urls", "matched_queries"):
+        for field in (
+            "source_names",
+            "publisher_names",
+            "evidence_urls",
+            "matched_queries",
+            "source_popularity",
+        ):
             story[field] = json.loads(story[field])
     return stories
+
+
+def _story_filter_clause(filters: dict[str, Any]) -> tuple[str, list[Any]]:
+    conditions: list[str] = []
+    parameters: list[Any] = []
+
+    search = str(filters.get("search", "")).strip().lower()
+    if search:
+        pattern = f"%{search}%"
+        conditions.append(
+            """
+            (
+                lower(s.title) LIKE ? OR lower(s.summary) LIKE ?
+                OR EXISTS (
+                    SELECT 1 FROM json_each(s.matched_queries) AS query
+                    WHERE lower(query.value) LIKE ?
+                )
+            )
+            """
+        )
+        parameters.extend((pattern, pattern, pattern))
+
+    evidence_group = filters.get("evidence_group", "all")
+    if evidence_group == "verified":
+        conditions.append("s.evidence_status IN ('primary_confirmed', 'corroborated')")
+    elif evidence_group == "review":
+        conditions.append("s.evidence_status NOT IN ('primary_confirmed', 'corroborated')")
+
+    evidence_status = filters.get("evidence_status")
+    if evidence_status:
+        conditions.append("s.evidence_status = ?")
+        parameters.append(evidence_status)
+
+    monitor = filters.get("monitor")
+    if monitor:
+        conditions.append(
+            "EXISTS (SELECT 1 FROM json_each(s.matched_queries) AS query WHERE query.value = ?)"
+        )
+        parameters.append(monitor)
+
+    publisher = filters.get("publisher")
+    if publisher:
+        conditions.append(
+            """
+            (
+                EXISTS (SELECT 1 FROM json_each(s.source_names) AS source WHERE source.value = ?)
+                OR EXISTS (SELECT 1 FROM json_each(s.publisher_names) AS name WHERE name.value = ?)
+            )
+            """
+        )
+        parameters.extend((publisher, publisher))
+
+    date_field = "s.published_at" if filters.get("date_basis") == "published" else "s.first_seen_at"
+    if filters.get("date_after"):
+        conditions.append(f"{date_field} >= ?")
+        parameters.append(filters["date_after"])
+    if filters.get("date_before"):
+        conditions.append(f"{date_field} < ?")
+        parameters.append(filters["date_before"])
+    if filters.get("date_basis") == "published" and (
+        filters.get("date_after") or filters.get("date_before")
+    ):
+        conditions.append("s.published_at IS NOT NULL")
+
+    read_status = filters.get("read_status", "all")
+    if read_status in {"read", "unread"}:
+        read_condition = "n.read_at IS NULL" if read_status == "unread" else "n.read_at IS NOT NULL"
+        conditions.append(
+            f"""
+            EXISTS (
+                SELECT 1 FROM browser_notifications AS n
+                WHERE n.story_id = s.id AND {read_condition}
+            )
+            """
+        )
+
+    min_relevance = filters.get("min_relevance")
+    if min_relevance is not None:
+        conditions.append("s.relevance_score >= ?")
+        parameters.append(min_relevance)
+
+    min_confidence = filters.get("min_confidence")
+    if min_confidence is not None:
+        conditions.append("s.confidence_score >= ?")
+        parameters.append(min_confidence)
+
+    corroboration = filters.get("corroboration", "all")
+    if corroboration == "primary":
+        conditions.append("s.evidence_status = 'primary_confirmed'")
+    elif corroboration == "multiple":
+        conditions.append("json_array_length(s.publisher_names) >= 2")
+    elif corroboration == "single":
+        conditions.append(
+            "json_array_length(s.publisher_names) < 2 AND s.evidence_status != 'primary_confirmed'"
+        )
+
+    email_status = filters.get("email_status", "all")
+    if email_status == "sent":
+        conditions.append("s.notified_at IS NOT NULL")
+    elif email_status == "unsent":
+        conditions.append("s.notified_at IS NULL")
+
+    hotlist_source = filters.get("hotlist_source")
+    rank_max = filters.get("rank_max")
+    hot_value_min = filters.get("hot_value_min")
+    if hotlist_source:
+        metric_conditions = ["json_extract(metric.value, '$.source_key') = ?"]
+        metric_parameters: list[Any] = [hotlist_source]
+        if rank_max is not None:
+            metric_conditions.append(
+                "CAST(json_extract(metric.value, '$.rank') AS INTEGER) <= ?"
+            )
+            metric_parameters.append(rank_max)
+        if hot_value_min is not None:
+            metric_conditions.append(
+                "CAST(json_extract(metric.value, '$.hot_value') AS REAL) >= ?"
+            )
+            metric_parameters.append(hot_value_min)
+        conditions.append(
+            "EXISTS (SELECT 1 FROM json_each(s.source_popularity) AS metric WHERE "
+            + " AND ".join(metric_conditions)
+            + ")"
+        )
+        parameters.extend(metric_parameters)
+    elif rank_max is not None or hot_value_min is not None:
+        conditions.append("0")
+
+    return (" AND ".join(conditions) if conditions else "1 = 1", parameters)
+
+
+def search_stories(
+    filters: dict[str, Any],
+    *,
+    limit: int,
+    offset: int,
+) -> tuple[list[dict[str, Any]], int]:
+    where_clause, parameters = _story_filter_clause(filters)
+    sort_by = filters.get("sort_by", "published_at")
+    direction = "ASC" if filters.get("sort_direction") == "asc" else "DESC"
+    sort_parameters: list[Any] = []
+
+    if sort_by == "relevance_score":
+        order_clause = f"s.relevance_score {direction}"
+    elif sort_by == "source_count":
+        order_clause = f"json_array_length(s.publisher_names) {direction}"
+    elif sort_by == "evidence_status":
+        evidence_order = (
+            "CASE s.evidence_status "
+            "WHEN 'primary_confirmed' THEN 0 WHEN 'corroborated' THEN 1 "
+            "WHEN 'unverified' THEN 2 WHEN 'needs_review' THEN 3 "
+            "WHEN 'suspicious' THEN 4 ELSE 5 END"
+        )
+        order_clause = f"{evidence_order} {direction}"
+    elif sort_by == "popularity":
+        hotlist_source = filters.get("hotlist_source")
+        if hotlist_source == "baidu-hot":
+            value = (
+                "(SELECT CAST(json_extract(metric.value, '$.rank') AS INTEGER) "
+                "FROM json_each(s.source_popularity) AS metric "
+                "WHERE json_extract(metric.value, '$.source_key') = ? LIMIT 1)"
+            )
+            order_clause = f"({value}) IS NULL ASC, {value} ASC"
+            sort_parameters.extend((hotlist_source, hotlist_source))
+        elif hotlist_source == "toutiao-hot":
+            value = (
+                "(SELECT CAST(json_extract(metric.value, '$.hot_value') AS REAL) "
+                "FROM json_each(s.source_popularity) AS metric "
+                "WHERE json_extract(metric.value, '$.source_key') = ? LIMIT 1)"
+            )
+            order_clause = f"({value}) IS NULL ASC, {value} DESC"
+            sort_parameters.extend((hotlist_source, hotlist_source))
+        else:
+            raise ValueError("Popularity sorting requires a supported hot-list source.")
+    else:
+        order_clause = f"s.published_at IS NULL ASC, s.published_at {direction}"
+
+    with connection() as conn:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS count FROM stories AS s WHERE {where_clause}",
+                parameters,
+            ).fetchone()["count"]
+        )
+        rows = conn.execute(
+            f"""
+            SELECT s.id, s.unique_key, s.title, s.url, s.summary, s.published_at,
+                   s.first_seen_at, s.relevance_score, s.confidence_score,
+                   s.evidence_status, s.assessment_reason, s.source_names,
+                   s.publisher_names, s.evidence_urls, s.matched_queries,
+                   s.source_popularity, s.notified_at,
+                   n.read_at AS notification_read_at
+            FROM stories AS s
+            LEFT JOIN browser_notifications AS n ON n.story_id = s.id
+            WHERE {where_clause}
+            ORDER BY {order_clause}, s.first_seen_at DESC, s.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*parameters, *sort_parameters, limit, offset],
+        ).fetchall()
+    stories = _dict_rows(rows)
+    for story in stories:
+        for field in (
+            "source_names",
+            "publisher_names",
+            "evidence_urls",
+            "matched_queries",
+            "source_popularity",
+        ):
+            story[field] = json.loads(story[field])
+        story["is_read"] = story["notification_read_at"] is not None
+    return stories, total
+
+
+def story_filter_options() -> dict[str, list[str]]:
+    with connection() as conn:
+        sources = conn.execute(
+            """
+            SELECT DISTINCT source.value AS value
+            FROM stories, json_each(stories.source_names) AS source
+            ORDER BY value COLLATE NOCASE
+            """
+        ).fetchall()
+        publishers = conn.execute(
+            """
+            SELECT DISTINCT publisher.value AS value
+            FROM stories, json_each(stories.publisher_names) AS publisher
+            ORDER BY value COLLATE NOCASE
+            """
+        ).fetchall()
+    return {
+        "sources": [str(row["value"]) for row in sources],
+        "publishers": [str(row["value"]) for row in publishers],
+    }
+
+
+def story_counts() -> dict[str, int]:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN evidence_status IN ('primary_confirmed', 'corroborated')
+                       THEN 1 ELSE 0 END) AS verified
+            FROM stories
+            """
+        ).fetchone()
+    return {"total": int(row["total"]), "verified": int(row["verified"] or 0)}
 
 
 def list_browser_notifications(limit: int = 30) -> list[dict[str, Any]]:
@@ -292,12 +570,14 @@ def upsert_story(
     publisher_names: list[str],
     evidence_urls: list[str],
     matched_queries: list[str],
+    source_popularity: list[dict[str, Any]] | None = None,
 ) -> tuple[int, bool, bool]:
+    source_popularity = source_popularity or []
     with connection() as conn:
         existing = conn.execute(
             """
             SELECT id, notified_at, source_names, publisher_names, evidence_urls,
-                   matched_queries
+                   matched_queries, source_popularity
             FROM stories
             WHERE unique_key = ? OR (? != '' AND title_normalized = ?)
             ORDER BY CASE WHEN unique_key = ? THEN 0 ELSE 1 END
@@ -326,6 +606,18 @@ def upsert_story(
                     json.loads(existing["matched_queries"]) + matched_queries
                 )
             )
+            popularity_by_source = {
+                str(item["source_key"]): item
+                for item in json.loads(existing["source_popularity"])
+                if isinstance(item, dict) and item.get("source_key")
+            }
+            popularity_by_source.update(
+                {
+                    str(item["source_key"]): item
+                    for item in source_popularity
+                    if isinstance(item, dict) and item.get("source_key")
+                }
+            )
             conn.execute(
                 """
                 UPDATE stories SET title = ?, title_normalized = ?,
@@ -333,7 +625,7 @@ def upsert_story(
                     relevance_score = MAX(relevance_score, ?),
                     confidence_score = MAX(confidence_score, ?), evidence_status = ?,
                     assessment_reason = ?, source_names = ?, publisher_names = ?,
-                    evidence_urls = ?, matched_queries = ?
+                    evidence_urls = ?, matched_queries = ?, source_popularity = ?
                 WHERE id = ?
                 """,
                 (
@@ -349,6 +641,7 @@ def upsert_story(
                     json.dumps(merged_publishers, ensure_ascii=False),
                     json.dumps(merged_evidence_urls, ensure_ascii=False),
                     json.dumps(merged_queries, ensure_ascii=False),
+                    json.dumps(list(popularity_by_source.values()), ensure_ascii=False),
                     existing["id"],
                 ),
             )
@@ -359,8 +652,9 @@ def upsert_story(
             INSERT INTO stories (
                 unique_key, title, title_normalized, url, summary, published_at, first_seen_at,
                 relevance_score, confidence_score, evidence_status, assessment_reason,
-                source_names, publisher_names, evidence_urls, matched_queries
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source_names, publisher_names, evidence_urls, matched_queries,
+                source_popularity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 unique_key,
@@ -378,6 +672,7 @@ def upsert_story(
                 json.dumps(publisher_names, ensure_ascii=False),
                 json.dumps(evidence_urls, ensure_ascii=False),
                 json.dumps(matched_queries, ensure_ascii=False),
+                json.dumps(source_popularity, ensure_ascii=False),
             ),
         )
         story_id = int(cursor.lastrowid)
