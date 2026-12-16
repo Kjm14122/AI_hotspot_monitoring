@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -249,6 +249,47 @@ def list_stories(limit: int = 60) -> list[dict[str, Any]]:
         ):
             story[field] = json.loads(story[field])
     return stories
+
+
+def delete_stale_stories(
+    *,
+    retention_days: int = 7,
+    now: datetime | None = None,
+) -> int:
+    if retention_days < 1:
+        raise ValueError("retention_days must be at least one.")
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    cutoff = (current_time.astimezone(timezone.utc) - timedelta(days=retention_days))
+    cutoff_text = cutoff.isoformat(timespec="seconds")
+    stale_condition = """
+        datetime(first_seen_at) < datetime(?)
+        OR (
+            published_at IS NOT NULL
+            AND datetime(published_at) < datetime(?)
+        )
+    """
+    with connection() as conn:
+        stale_ids = [
+            int(row["id"])
+            for row in conn.execute(
+                f"SELECT id FROM stories WHERE {stale_condition}",
+                (cutoff_text, cutoff_text),
+            ).fetchall()
+        ]
+        if not stale_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in stale_ids)
+        conn.execute(
+            f"DELETE FROM browser_notifications WHERE story_id IN ({placeholders})",
+            stale_ids,
+        )
+        conn.execute(
+            f"DELETE FROM stories WHERE id IN ({placeholders})",
+            stale_ids,
+        )
+        return len(stale_ids)
 
 
 def _story_filter_clause(filters: dict[str, Any]) -> tuple[str, list[Any]]:

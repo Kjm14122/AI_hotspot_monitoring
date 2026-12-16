@@ -59,6 +59,12 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 - Apply search, filters, sorting, and pagination on the server so results are not limited to the first 60 records held in the browser.
 - Persist Baidu rank and Toutiao hot value as structured, per-source story metrics. Popularity filtering and sorting must select one hot-list source; do not compare raw scores across different sources.
 
+### Story retention
+
+- Keep stories discovered within the last seven days only.
+- Also remove a story when its known publication time is older than seven days, even if it was discovered recently.
+- For stories without a publication timestamp, use the discovery time; clean stale stories on application startup and every scan, and remove their browser notifications with them.
+
 ## Responsible source collection
 
 - Use public feeds and public pages only. Do not bypass authentication, CAPTCHAs, access controls, or anti-bot protections.
@@ -114,6 +120,7 @@ Create a distinctive “Signal Harbor” newsroom console rather than a generic 
 - AI output distinguishes corroborated information from single-source/unverified claims; failures are visible and never produce success-shaped verification.
 - A matching, corroborated, previously unnotified story produces one email; repeated scans do not send it again.
 - The story feed supports server-side filtering, the confirmed sort options, and pagination; hot-list metrics are ranked only within their own source.
+- Stale stories are removed on startup and during scans according to both discovery and known publication times.
 - The dashboard is usable at desktop and mobile widths and includes loading, empty, and error states.
 - Automated tests pass without real SiliconFlow or SMTP credentials.
 - Before Agent Skill work begins, the user has a chance to inspect and accept the web MVP.

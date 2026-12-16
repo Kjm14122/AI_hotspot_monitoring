@@ -51,6 +51,7 @@ class EmailInput(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.initialize_database()
+    database.delete_stale_stories()
     database.remove_source_states(RETIRED_SOURCE_KEYS)
     database.remove_source_health(RETIRED_SOURCE_KEYS)
     scanner = HotspotScanner()

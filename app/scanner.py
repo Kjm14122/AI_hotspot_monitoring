@@ -61,6 +61,7 @@ class HotspotScanner:
             errors: list[str] = []
             monitors = [monitor for monitor in database.list_monitors() if monitor["enabled"]]
             try:
+                database.delete_stale_stories()
                 source_results = await self.collector.collect(monitors, force=force)
                 definitions = {
                     definition.key: definition

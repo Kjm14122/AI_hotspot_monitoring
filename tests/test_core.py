@@ -497,6 +497,88 @@ def test_story_upsert_deduplicates_normalized_titles_and_merges_sources(
     assert database.unread_browser_notification_count() == 1
 
 
+def test_delete_stale_stories_uses_discovery_and_publication_dates(
+    temporary_database,
+):
+    now = datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc)
+    stories = {}
+    for key, published_at in (
+        ("old-discovery", "2026-12-15T08:00:00+00:00"),
+        ("old-publication", "2026-12-08T08:59:59+00:00"),
+        ("exact-cutoff", "2026-12-09T09:00:00+00:00"),
+        ("recent-undated", None),
+        ("recent", "2026-12-15T08:00:00+00:00"),
+    ):
+        story_id, _, _ = database.upsert_story(
+            unique_key=f"https://example.com/{key}",
+            title=f"Story {key}",
+            url=f"https://example.com/{key}",
+            summary="Retention fixture.",
+            published_at=published_at,
+            relevance_score=0.8,
+            confidence_score=0.8,
+            evidence_status="unverified",
+            assessment_reason="Test.",
+            source_names=["Fixture"],
+            publisher_names=["Fixture publisher"],
+            evidence_urls=[f"https://example.com/{key}"],
+            matched_queries=["retention"],
+        )
+        stories[key] = story_id
+
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            (
+                "2026-12-09T08:59:59+00:00",
+                stories["old-discovery"],
+            ),
+        )
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            (
+                "2026-12-15T08:00:00+00:00",
+                stories["old-publication"],
+            ),
+        )
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            (
+                "2026-12-15T08:00:00+00:00",
+                stories["exact-cutoff"],
+            ),
+        )
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            (
+                "2026-12-15T08:00:00+00:00",
+                stories["recent-undated"],
+            ),
+        )
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            ("2026-12-15T08:00:00+00:00", stories["recent"]),
+        )
+
+    deleted = database.delete_stale_stories(now=now)
+
+    assert deleted == 2
+    remaining_ids = {story["id"] for story in database.list_stories()}
+    assert remaining_ids == {
+        stories["exact-cutoff"],
+        stories["recent-undated"],
+        stories["recent"],
+    }
+    assert database.unread_browser_notification_count() == 3
+
+
+def test_delete_stale_stories_rejects_nonpositive_retention(
+    temporary_database,
+):
+    with pytest.raises(ValueError, match="at least one"):
+        database.delete_stale_stories(retention_days=0)
+
+
 def test_story_search_filters_sorts_and_paginates(temporary_database):
     base = {
         "summary": "A concise update.",
