@@ -1,6 +1,5 @@
 const state = {
   overview: null,
-  storyFilter: "all",
   notificationIds: null,
   page: 1,
   requestSequence: 0,
@@ -66,6 +65,14 @@ function timeLabel(value) {
   return `${Math.floor(hours / 24)} 天前`;
 }
 
+function fullTimestamp(value) {
+  if (!value) return "时间未知";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 function formatClock(value) {
   if (!value) return "—";
   const date = new Date(value);
@@ -76,14 +83,24 @@ function formatClock(value) {
 
 function evidenceLabel(status) {
   const labels = {
-    primary_confirmed: ["官方一手来源", "verified"],
+    primary_confirmed: ["官方一手", "official"],
     corroborated: ["多源佐证", "verified"],
-    unverified: ["单源 / 待核验", "review"],
+    unverified: ["单源待核验", "review"],
     suspicious: ["存疑线索", "alert"],
     assessment_failed: ["AI 评估失败", "alert"],
     needs_review: ["待核验", "review"],
   };
   return labels[status] || ["待核验", "review"];
+}
+
+function compactCount(value) {
+  const count = Number(value);
+  return Number.isFinite(count)
+    ? new Intl.NumberFormat("zh-CN", {
+      notation: "compact",
+      maximumFractionDigits: 1,
+    }).format(count)
+    : escapeHtml(value);
 }
 
 function renderMonitors(monitors) {
@@ -114,17 +131,12 @@ function renderMonitors(monitors) {
 function renderStories(stories, data) {
   const counts = data.story_counts || { total: data.story_total, verified: 0 };
   byId("metric-verified").textContent = String(counts.verified || 0).padStart(2, "0");
-  byId("story-count").textContent = String(data.story_total || 0);
   byId("nav-story-count").textContent = String(counts.total || 0);
 
   if (!stories.length) {
     const hasStories = counts.total > 0;
-    const hotlistSource = byId("story-hotlist-source").value;
-    const message = hotlistSource && hasStories
-      ? "历史记录尚未保存该榜单的热度数据；下一轮采集后即可按热度筛选或排序。"
-      : "调整筛选条件，或等待下一轮扫描。";
     byId("stories").innerHTML = hasStories
-      ? `<div class="empty-state"><span class="empty-orbit" aria-hidden="true"><i></i></span><strong>没有找到匹配的发现</strong><p>${escapeHtml(message)}</p></div>`
+      ? '<div class="empty-state"><span class="empty-orbit" aria-hidden="true"><i></i></span><strong>没有找到匹配的发现</strong><p>调整筛选条件，或等待下一轮扫描。</p></div>'
       : '<div class="empty-state"><span class="empty-orbit" aria-hidden="true"><i></i></span><strong>雷达已就绪，等待第一束信号</strong><p>添加监控关键词或领域，然后点击“立即扫描”。<br>发现会附上来源与 AI 证据判断，不确定的信息会明确标记。</p><a href="#watchlist">先添加一个监控主题 <span aria-hidden="true">↗</span></a></div>';
     renderPagination(data);
     return;
@@ -132,44 +144,122 @@ function renderStories(stories, data) {
 
   byId("stories").innerHTML = stories.map((story, index) => {
     const [label, badge] = evidenceLabel(story.evidence_status);
-    const sources = (story.evidence_urls || []).map((url, sourceIndex) => {
-      const href = safeUrl(url);
-      if (!href) return "";
-      const sourceName = story.source_names?.[sourceIndex] || new URL(href).hostname;
-      return `<a class="source-pill" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(sourceName)} ↗</a>`;
-    }).join("");
-    const queryTags = (story.matched_queries || []).map((query) =>
-      `<span class="story-tag">${escapeHtml(query)}</span>`,
-    ).join("");
-    const popularity = (story.source_popularity || []).map((item) => {
-      if (item.rank != null) {
-        return `<span class="source-pill story-popularity">${escapeHtml(item.source_name)} #${escapeHtml(item.rank)}</span>`;
-      }
-      if (item.hot_value != null) {
-        return `<span class="source-pill story-popularity">${escapeHtml(item.source_name)} ${escapeHtml(item.hot_value)}</span>`;
-      }
-      return "";
-    }).join("");
-    const confidence = Math.round(Number(story.confidence_score || 0) * 100);
+    const heatScore = Math.min(100, Math.max(0, Math.round(Number(story.heat_score) || 0)));
+    const relevance = Math.min(100, Math.max(0, Math.round(Number(story.relevance_score || 0) * 100)));
+    const confidence = Math.min(100, Math.max(0, Math.round(Number(story.confidence_score || 0) * 100)));
+    const heatTone = heatScore <= 30
+      ? "muted"
+      : heatScore <= 60
+        ? "orange"
+        : heatScore <= 85
+          ? "blue"
+          : "red";
+    const relevanceTone = relevance > 80 ? "good" : relevance >= 50 ? "medium" : "muted";
+    const importanceLabels = { critical: "紧急", high: "重要", medium: "一般", low: "较低" };
+    const timestamp = story.published_at || story.first_seen_at;
+    const sourceName = story.source_names?.[0]
+      || story.publisher_names?.[0]
+      || (safeUrl(story.url) ? new URL(safeUrl(story.url)).hostname : "未知来源");
+    const sourceUrl = safeUrl(story.url) || safeUrl(story.evidence_urls?.[0]);
+    const sourceCount = new Set((story.source_names || []).filter(Boolean)).size;
+    const popularity = (story.source_popularity || []).flatMap((item) => (
+      [["likes", "赞"], ["favorites", "藏"], ["views", "浏览"]]
+        .filter(([key]) => item[key] != null)
+        .map(([key, metricLabel]) => `
+          <span class="engagement-item" title="${escapeHtml(item.source_name || sourceName)} · ${metricLabel}">
+            <span>${metricLabel}</span><strong>${compactCount(item[key])}</strong>
+          </span>`)
+    )).join("");
+    const reason = story.assessment_reason
+      ? escapeHtml(story.assessment_reason)
+      : "暂无判断依据。";
+    const titleUrl = safeUrl(story.url) || safeUrl(story.evidence_urls?.[0]);
+    const titleMarkup = titleUrl
+      ? `<a class="story-title-link" href="${escapeHtml(titleUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(story.title)}</a>`
+      : escapeHtml(story.title);
+    const heatBasis = story.heat_data_available
+      ? "依据可用热度信号估算"
+      : "暂无热榜或互动计数，按来源覆盖度估算";
+
     return `
       <article class="story-card" id="story-${story.id}" style="animation-delay:${Math.min(index, 6) * 35}ms">
         <div class="story-meta">
-          <span class="story-time">${escapeHtml(timeLabel(story.published_at || story.first_seen_at))}</span>
-          <span class="story-separator">/</span>
-          ${queryTags}
-          <span class="evidence-badge ${badge}">${label}</span>
+          <div class="story-meta-main">
+            <span class="story-trend" aria-hidden="true">↗</span>
+            <time class="story-time" datetime="${escapeHtml(timestamp || "")}" title="${escapeHtml(fullTimestamp(timestamp))}">${escapeHtml(timeLabel(timestamp))}</time>
+            ${sourceUrl
+              ? `<a class="story-source-name" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(sourceName)}</a>`
+              : `<span class="story-source-name">${escapeHtml(sourceName)}</span>`}
+          </div>
+          <div class="story-actions" aria-label="热点操作">
+            <button type="button" class="story-action" data-story-copy="link" data-story-id="${story.id}" aria-label="复制原文链接" title="复制原文链接">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5 9.5 6.5M5.2 11.8l-1 1a2.1 2.1 0 0 1-3-3l3-3a2.1 2.1 0 0 1 3 0M10.8 4.2l1-1a2.1 2.1 0 0 1 3 3l-3 3a2.1 2.1 0 0 1-3 0"/></svg>
+            </button>
+            <button type="button" class="story-action" data-story-copy="title" data-story-id="${story.id}" aria-label="复制标题" title="复制标题">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 6.5h12M2 9.5h8M2 12.5h6"/></svg>
+            </button>
+          </div>
         </div>
-        <h3>${escapeHtml(story.title)}</h3>
-        <p>${escapeHtml(story.summary || "暂时没有可展示的摘要。")}</p>
-        ${story.assessment_reason ? `<p class="story-reason">判断依据：${escapeHtml(story.assessment_reason)}</p>` : ""}
+        <h3 class="story-title">${titleMarkup}</h3>
+        <div class="story-metrics" aria-label="热点指标">
+          <div class="heat-metric ${heatTone}" title="${escapeHtml(heatBasis)}">
+            <span class="metric-label">热度</span>
+            <span class="heat-track" role="progressbar" aria-label="综合热度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${heatScore}">
+              <span class="heat-fill" style="width:${heatScore}%"></span>
+            </span>
+            <strong>${heatScore}</strong>
+          </div>
+          <span class="metric-divider" aria-hidden="true"></span>
+          <span class="relevance-metric ${relevanceTone}">相关 ${relevance}%</span>
+          <span class="metric-divider" aria-hidden="true"></span>
+          <span class="evidence-badge ${badge}" title="AI 置信度 ${confidence}%">${label} · ${confidence}%</span>
+          ${sourceCount > 1
+            ? `<span class="metric-divider" aria-hidden="true"></span><span class="source-count">${sourceCount} 来源</span>`
+            : ""}
+          <span class="metric-divider" aria-hidden="true"></span>
+          <span class="importance-badge">重要性：${escapeHtml(importanceLabels[story.importance_level] || "一般")}</span>
+        </div>
+        <p class="story-summary">${escapeHtml(story.summary || "暂时没有可展示的摘要。")}</p>
         <div class="story-bottom">
-          <div class="story-sources">${sources || `<a class="source-pill" href="${escapeHtml(safeUrl(story.url))}" target="_blank" rel="noopener noreferrer">查看来源 ↗</a>`}${popularity}</div>
-          <span class="story-confidence">AI ${confidence}%</span>
+          <details class="story-reason">
+            <summary><span class="reason-chevron" aria-hidden="true">›</span>判断依据</summary>
+            <p>${reason}</p>
+          </details>
+          <div class="story-engagement" aria-label="互动数据">${popularity || '<span class="engagement-empty">暂无互动数据</span>'}</div>
         </div>
       </article>`;
   }).join("");
   renderPagination(data);
 }
+
+byId("stories").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-story-copy]");
+  if (!button) return;
+
+  const story = state.overview?.stories.find(
+    (item) => String(item.id) === button.dataset.storyId,
+  );
+  if (!story) {
+    showToast("无法找到这条热点，请刷新页面后重试。", true);
+    return;
+  }
+
+  const copyType = button.dataset.storyCopy;
+  const text = copyType === "title"
+    ? story.title
+    : safeUrl(story.url) || safeUrl(story.evidence_urls?.[0]);
+  if (!text) {
+    showToast("这条热点没有可复制的原文链接。", true);
+    return;
+  }
+
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(copyType === "title" ? "标题已复制。" : "原文链接已复制。");
+  } catch {
+    showToast("复制失败，请检查浏览器剪贴板权限。", true);
+  }
+});
 
 function renderPagination(data) {
   const pagination = byId("story-pagination");
@@ -200,64 +290,18 @@ function renderFilterOptions(data) {
   replaceOptions(byId("story-publisher"), [...new Set(options)].sort(), "全部来源");
 }
 
-function updateFilterHint() {
-  const dateFrom = byId("story-date-from").value;
-  const dateTo = byId("story-date-to").value;
-  if (byId("story-time-range").value === "custom") {
-    if (!dateFrom && !dateTo) {
-      byId("story-filter-hint").textContent = "自定义时间范围至少填写开始或结束日期。";
-      return;
-    }
-    if (dateFrom && dateTo && dateFrom > dateTo) {
-      byId("story-filter-hint").textContent = "开始日期不能晚于结束日期。";
-      return;
-    }
-  }
-  const source = byId("story-hotlist-source").value;
-  const popularitySort = byId("story-sort").value.startsWith("popularity:");
-  const hint = byId("story-filter-hint");
-  if (popularitySort && !source) {
-    hint.textContent = "热度排序请先选择百度或头条榜单；不同来源不做跨榜比较。";
-    return;
-  }
-  if (source) {
-    const sourceName = source === "baidu-hot" ? "百度热搜" : source === "toutiao-hot" ? "今日头条" : "";
-    hint.textContent = sourceName
-      ? `${popularitySort ? "热度排序" : "热榜筛选"}仅针对 ${sourceName}，不跨来源比较。`
-      : "";
-    return;
-  }
-  hint.textContent = "";
-}
-
 function storyQueryParams() {
-  const [sortBy, sortDirection] = byId("story-sort").value.split(":");
   const params = new URLSearchParams({
     search: byId("story-filter").value.trim(),
     page: String(state.page),
-    page_size: "20",
-    sort_by: sortBy,
-    sort_direction: sortDirection,
-    evidence_group: state.storyFilter,
-    evidence_status: byId("story-evidence").value,
+    page_size: "10",
+    sort_by: byId("story-sort").value,
     monitor: byId("story-monitor").value,
-    publisher: byId("story-publisher").value,
+    source: byId("story-publisher").value,
+    importance: byId("story-importance").value,
     time_range: byId("story-time-range").value,
-    date_basis: byId("story-date-basis").value,
-    read_status: byId("story-read-status").value,
-    min_relevance: String(Number(byId("story-min-relevance").value || 0) / 100),
-    min_confidence: String(Number(byId("story-min-confidence").value || 0) / 100),
-    corroboration: byId("story-corroboration").value,
     email_status: byId("story-email-status").value,
-    hotlist_source: byId("story-hotlist-source").value,
-    rank_max: byId("story-rank-max").value,
-    hot_value_min: byId("story-hot-value-min").value,
   });
-  if (byId("story-time-range").value === "custom") {
-    params.set("date_from", byId("story-date-from").value);
-    params.set("date_to", byId("story-date-to").value);
-    params.set("timezone_offset_minutes", String(-new Date().getTimezoneOffset()));
-  }
   for (const [key, value] of [...params.entries()]) {
     if (!value) params.delete(key);
   }
@@ -299,13 +343,105 @@ function renderSources(sources) {
     : '<p class="source-empty">扫描后显示各来源状态。</p>';
 }
 
-function renderScan(scan, isRunning) {
-  const running = isRunning || scan.status === "in_progress";
-  byId("sidebar-status").textContent = running
+function sourceErrorType(error) {
+  const detail = String(error || "").replace(/^[^:]+:\s*/, "").trim();
+  const robotStatus = detail.match(/robots\.txt[^\n]*?HTTP\s+\d{3}/i);
+  if (robotStatus) return robotStatus[0];
+  if (/robots\.txt/i.test(detail)) return "robots.txt 规则错误";
+  const timeout = detail.match(/\b[A-Za-z]*Timeout(?:Error)?\b/i);
+  if (timeout) return timeout[0];
+  const httpStatus = detail.match(/\bHTTP\s+\d{3}\b/i);
+  if (httpStatus) return httpStatus[0];
+  const exception = detail.match(/\b[A-Za-z]+(?:Error|Exception)\b/);
+  if (exception) return exception[0];
+  return detail.split(/[.;]/, 1)[0].trim().slice(0, 48) || "未知错误";
+}
+
+function renderSourceErrors(sources, scan, running) {
+  const sourceGroups = new Map();
+  for (const source of sources) {
+    if (!source.error) continue;
+    const key = String(source.source_key || source.source_name).replace(/-\d+$/, "");
+    const group = sourceGroups.get(key) || {
+      sourceName: (source.source_name || key).split(" · ")[0],
+      attemptedAt: source.last_attempt_at,
+      messages: [],
+    };
+    group.messages.push(...String(source.error).split("\n").filter(Boolean));
+    if (
+      source.last_attempt_at
+      && (!group.attemptedAt || source.last_attempt_at > group.attemptedAt)
+    ) {
+      group.attemptedAt = source.last_attempt_at;
+    }
+    sourceGroups.set(key, group);
+  }
+
+  const knownSourceErrors = new Set(
+    [...sourceGroups.values()].flatMap((group) => group.messages.map((message) => message.trim())),
+  );
+  const scanErrors = String(scan.error || "")
+    .split("\n")
+    .map((message) => message.trim())
+    .filter((message) => message && !knownSourceErrors.has(message));
+  const hasErrors = sourceGroups.size > 0 || scanErrors.length > 0;
+  const toggle = byId("sidebar-status");
+  const panel = byId("source-error-panel");
+  const expanded = hasErrors && toggle.getAttribute("aria-expanded") === "true";
+  const sidebarBottom = document.querySelector(".sidebar-bottom");
+
+  toggle.textContent = running
     ? "正在扫描"
-    : scan.status === "partial"
+    : sourceGroups.size
       ? "部分来源异常"
-      : "雷达已就绪";
+      : scanErrors.length
+        ? "扫描存在异常"
+        : scan.status === "failed"
+          ? "扫描失败"
+          : "雷达已就绪";
+  toggle.disabled = !hasErrors;
+  toggle.setAttribute("aria-expanded", String(expanded));
+  byId("sidebar-status-detail").textContent = sourceGroups.size
+    ? `${sourceGroups.size} 个数据源异常 · 点击查看详情`
+    : scanErrors.length
+      ? `${scanErrors.length} 条扫描错误 · 点击查看详情`
+      : `多源扫描 · 每 ${state.overview?.poll_interval_minutes || 15} 分钟`;
+  panel.hidden = !expanded;
+  sidebarBottom.classList.toggle("has-source-errors", hasErrors);
+
+  const groups = [...sourceGroups.values()].map((group) => ({
+    sourceName: group.sourceName,
+    attemptedAt: group.attemptedAt,
+    messages: group.messages,
+  }));
+  if (scanErrors.length) {
+    groups.push({
+      sourceName: "扫描流程",
+      attemptedAt: scan.completed_at || scan.started_at,
+      messages: scanErrors,
+    });
+  }
+
+  byId("source-error-list").innerHTML = groups.length
+    ? groups.map((group) => `
+      <section class="source-error-group">
+        <div class="source-error-heading">
+          <strong>${escapeHtml(group.sourceName)}</strong>
+          <time datetime="${escapeHtml(group.attemptedAt || "")}" title="最近一次错误时间">
+            最近错误 ${escapeHtml(group.attemptedAt ? fullTimestamp(group.attemptedAt) : "时间未知")}
+          </time>
+        </div>
+        ${group.messages.map((message) => `
+          <div class="source-error-item">
+            <span class="source-error-type">${escapeHtml(sourceErrorType(message))}</span>
+            <p>${escapeHtml(message)}</p>
+          </div>`).join("")}
+      </section>`).join("")
+    : "";
+}
+
+function renderScan(scan, isRunning, sources) {
+  const running = isRunning || scan.status === "in_progress";
   document.querySelector(".status-pulse").classList.toggle("busy", running);
   byId("scan-now").disabled = running;
   byId("scan-caption").textContent = running
@@ -315,16 +451,16 @@ function renderScan(scan, isRunning) {
       : "首次扫描后，这里会出现真实发现";
   byId("metric-last-scan").textContent = formatClock(scan.completed_at);
   byId("metric-next-scan").textContent = running ? "扫描进行中" : "定时扫描已启用";
-
-  const priorError = document.querySelector(".scan-error");
-  if (priorError) priorError.remove();
-  if (scan.error && scan.status !== "in_progress") {
-    const error = document.createElement("div");
-    error.className = "scan-error";
-    error.textContent = scan.error;
-    byId("stories").prepend(error);
-  }
+  renderSourceErrors(sources, scan, running);
 }
+
+byId("sidebar-status").addEventListener("click", () => {
+  const toggle = byId("sidebar-status");
+  if (toggle.disabled) return;
+  const expanded = toggle.getAttribute("aria-expanded") !== "true";
+  toggle.setAttribute("aria-expanded", String(expanded));
+  byId("source-error-panel").hidden = !expanded;
+});
 
 function renderNotifications(notifications, unreadCount) {
   const badge = byId("notification-badge");
@@ -371,13 +507,6 @@ function renderConfig(data) {
 }
 
 async function refreshOverview() {
-  if (byId("story-time-range").value === "custom"
-    && (!byId("story-date-from").value && !byId("story-date-to").value
-      || byId("story-date-from").value && byId("story-date-to").value
-        && byId("story-date-from").value > byId("story-date-to").value)) {
-    updateFilterHint();
-    return;
-  }
   const requestSequence = ++state.requestSequence;
   try {
     const data = await api(`/api/overview?${storyQueryParams().toString()}`);
@@ -391,9 +520,8 @@ async function refreshOverview() {
       data.unread_notification_count,
     );
     renderSources(data.sources);
-    renderScan(data.scan, data.scan_running);
+    renderScan(data.scan, data.scan_running, data.sources);
     renderConfig(data);
-    updateFilterHint();
   } catch (error) {
     if (requestSequence !== state.requestSequence) return;
     byId("sidebar-status").textContent = "连接失败";
@@ -402,38 +530,14 @@ async function refreshOverview() {
 }
 
 function resetStoryFilters() {
-  state.storyFilter = "all";
   state.page = 1;
-  document.querySelectorAll(".feed-tab").forEach((tab) =>
-    tab.classList.toggle("active", tab.dataset.filter === "all"),
-  );
   byId("story-filter").value = "";
-  byId("story-sort").value = "published_at:desc";
-  byId("story-evidence").value = "";
+  byId("story-sort").value = "heat_score";
   byId("story-monitor").value = "";
   byId("story-publisher").value = "";
   byId("story-time-range").value = "all";
-  byId("story-date-basis").value = "published";
-  byId("story-date-from").value = "";
-  byId("story-date-to").value = "";
-  byId("story-read-status").value = "all";
-  byId("story-min-relevance").value = "0";
-  byId("story-min-confidence").value = "0";
-  byId("story-corroboration").value = "all";
+  byId("story-importance").value = "";
   byId("story-email-status").value = "all";
-  byId("story-hotlist-source").value = "";
-  byId("story-rank-max").value = "";
-  byId("story-hot-value-min").value = "";
-  updateConditionalFilters();
-}
-
-function updateConditionalFilters() {
-  const timeRange = byId("story-time-range").value;
-  byId("custom-date-range").hidden = timeRange !== "custom";
-  const source = byId("story-hotlist-source").value;
-  byId("story-rank-max").disabled = source === "toutiao-hot";
-  byId("story-hot-value-min").disabled = source === "baidu-hot";
-  updateFilterHint();
 }
 
 byId("monitor-form").addEventListener("submit", async (event) => {
@@ -555,15 +659,6 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-document.querySelector(".feed-tabs").addEventListener("click", (event) => {
-  const button = event.target.closest("button[data-filter]");
-  if (!button) return;
-  state.storyFilter = button.dataset.filter;
-  state.page = 1;
-  document.querySelectorAll(".feed-tab").forEach((tab) => tab.classList.toggle("active", tab === button));
-  refreshOverview();
-});
-
 let searchTimer;
 byId("story-filter").addEventListener("input", () => {
   state.page = 1;
@@ -573,29 +668,12 @@ byId("story-filter").addEventListener("input", () => {
 
 byId("feed-controls").addEventListener("change", (event) => {
   if (!event.target.matches("select, input")) return;
-  if (event.target.id === "story-sort" && event.target.value.startsWith("popularity:")
-    && !byId("story-hotlist-source").value) {
-    byId("story-hotlist-source").value = "baidu-hot";
-  }
-  if (event.target.id === "story-rank-max" && event.target.value
-    && !byId("story-hotlist-source").value) {
-    byId("story-hotlist-source").value = "baidu-hot";
-  }
-  if (event.target.id === "story-hot-value-min" && event.target.value
-    && !byId("story-hotlist-source").value) {
-    byId("story-hotlist-source").value = "toutiao-hot";
-  }
-  if (event.target.id === "story-hotlist-source") {
-    if (event.target.value === "baidu-hot") byId("story-hot-value-min").value = "";
-    if (event.target.value === "toutiao-hot") byId("story-rank-max").value = "";
-  }
-  updateConditionalFilters();
   state.page = 1;
   refreshOverview();
 });
 
 byId("feed-controls").addEventListener("input", (event) => {
-  if (!event.target.matches("input[type=number], input[type=date]")) return;
+  if (!event.target.matches("input")) return;
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => {
     state.page = 1;
@@ -635,6 +713,5 @@ byId("today-stamp").textContent = new Intl.DateTimeFormat("zh-CN", {
   weekday: "short",
 }).format(new Date()).replaceAll("/", ".");
 
-updateConditionalFilters();
 refreshOverview();
 window.setInterval(refreshOverview, 10_000);

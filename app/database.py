@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -81,6 +82,10 @@ def initialize_database() -> None:
                 first_seen_at TEXT NOT NULL,
                 relevance_score REAL NOT NULL DEFAULT 0,
                 confidence_score REAL NOT NULL DEFAULT 0,
+                importance_level TEXT NOT NULL DEFAULT 'medium',
+                heat_score INTEGER NOT NULL DEFAULT 0,
+                heat_level INTEGER NOT NULL DEFAULT 1,
+                heat_data_available INTEGER NOT NULL DEFAULT 0,
                 evidence_status TEXT NOT NULL DEFAULT 'needs_review',
                 assessment_reason TEXT NOT NULL DEFAULT '',
                 source_names TEXT NOT NULL DEFAULT '[]',
@@ -150,6 +155,14 @@ def initialize_database() -> None:
             conn.execute(
                 "ALTER TABLE stories ADD COLUMN source_popularity TEXT NOT NULL DEFAULT '[]'"
             )
+        for column, definition in (
+            ("importance_level", "TEXT NOT NULL DEFAULT 'medium'"),
+            ("heat_score", "INTEGER NOT NULL DEFAULT 0"),
+            ("heat_level", "INTEGER NOT NULL DEFAULT 1"),
+            ("heat_data_available", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if column not in story_columns:
+                conn.execute(f"ALTER TABLE stories ADD COLUMN {column} {definition}")
         rows = conn.execute(
             "SELECT id, title FROM stories WHERE title_normalized = ''"
         ).fetchall()
@@ -163,6 +176,21 @@ def initialize_database() -> None:
             ON stories(title_normalized)
             """
         )
+        heat_rows = conn.execute(
+            "SELECT id, publisher_names, source_popularity FROM stories"
+        ).fetchall()
+        for row in heat_rows:
+            heat_score, heat_level, heat_data_available = calculate_heat(
+                json.loads(row["source_popularity"]),
+                len(json.loads(row["publisher_names"])),
+            )
+            conn.execute(
+                """
+                UPDATE stories SET heat_score = ?, heat_level = ?,
+                    heat_data_available = ? WHERE id = ?
+                """,
+                (heat_score, heat_level, int(heat_data_available), row["id"]),
+            )
 
 
 def _dict_rows(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -230,6 +258,7 @@ def list_stories(limit: int = 60) -> list[dict[str, Any]]:
             """
             SELECT id, unique_key, title, url, summary, published_at, first_seen_at,
                    relevance_score, confidence_score, evidence_status,
+                   importance_level, heat_score, heat_level, heat_data_available,
                    assessment_reason, source_names, publisher_names, evidence_urls,
                    matched_queries, source_popularity, notified_at
             FROM stories
@@ -249,6 +278,161 @@ def list_stories(limit: int = 60) -> list[dict[str, Any]]:
         ):
             story[field] = json.loads(story[field])
     return stories
+
+
+ENGAGEMENT_WEIGHTS = {
+    "views": 0.3,
+    "likes": 0.25,
+    "favorites": 0.2,
+    "shares": 0.15,
+    "comments": 0.1,
+}
+ENGAGEMENT_CAPS = {
+    "views": 10_000_000,
+    "likes": 1_000_000,
+    "favorites": 1_000_000,
+    "shares": 100_000,
+    "comments": 50_000,
+}
+
+
+def _normalized_count(value: Any, cap: int) -> float | None:
+    try:
+        count = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(count) or count < 0:
+        return None
+    return min(100.0, 100.0 * math.log1p(count) / math.log1p(cap))
+
+
+def calculate_heat(
+    source_popularity: list[dict[str, Any]],
+    publisher_count: int,
+) -> tuple[int, int, bool]:
+    source_scores: list[float] = []
+    has_metrics = False
+    for metric in source_popularity:
+        components: list[tuple[float, float]] = []
+        rank = metric.get("rank")
+        if isinstance(rank, int) and not isinstance(rank, bool) and rank > 0:
+            components.append(
+                (max(0.0, 100.0 * (1 - (rank - 1) / 34)), 0.45)
+            )
+            has_metrics = True
+        hot_value = _normalized_count(metric.get("hot_value"), 10_000_000)
+        if hot_value is not None:
+            components.append((hot_value, 0.45))
+            has_metrics = True
+
+        engagement_components = [
+            (score, ENGAGEMENT_WEIGHTS[name])
+            for name, cap in ENGAGEMENT_CAPS.items()
+            if (score := _normalized_count(metric.get(name), cap)) is not None
+            and metric.get(name) is not None
+        ]
+        rating = metric.get("rating")
+        rating_count = metric.get("rating_count")
+        if rating is not None:
+            try:
+                rating_value = float(rating)
+            except (TypeError, ValueError):
+                rating_value = math.nan
+            if math.isfinite(rating_value):
+                normalized_rating = max(0.0, min(100.0, rating_value * 20))
+                try:
+                    rating_total = max(0, int(rating_count or 0))
+                except (TypeError, ValueError):
+                    rating_total = 0
+                confidence = min(1.0, math.log1p(rating_total) / math.log1p(100))
+                engagement_components.append(
+                    (normalized_rating, max(0.025, 0.1 * confidence))
+                )
+                has_metrics = True
+        if engagement_components:
+            engagement_weight = sum(weight for _, weight in engagement_components)
+            engagement_score = sum(
+                score * weight for score, weight in engagement_components
+            ) / engagement_weight
+            components.append((engagement_score, 0.55))
+            has_metrics = True
+
+        if components:
+            total_weight = sum(weight for _, weight in components)
+            source_scores.append(
+                sum(score * weight for score, weight in components) / total_weight
+            )
+
+    cross_source_score = min(100, max(0, (publisher_count - 1) * 25))
+    if source_scores:
+        score = round(0.8 * max(source_scores) + 0.2 * cross_source_score)
+    else:
+        score = cross_source_score
+    level = 1 if score < 10 else 2 if score < 25 else 3 if score < 50 else 4
+    return score, level, has_metrics
+
+
+def update_story_source_popularity(
+    story_id: int,
+    source_key: str,
+    source_name: str,
+    metrics: dict[str, int],
+) -> bool:
+    if not metrics:
+        return False
+    if any(
+        name not in ENGAGEMENT_CAPS
+        or isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        for name, value in metrics.items()
+    ):
+        raise ValueError("Source engagement metrics must be non-negative counts.")
+
+    with connection() as conn:
+        row = conn.execute(
+            """
+            SELECT publisher_names, source_popularity
+            FROM stories WHERE id = ?
+            """,
+            (story_id,),
+        ).fetchone()
+        if row is None:
+            return False
+
+        popularity = json.loads(row["source_popularity"])
+        popularity_by_source = {
+            str(item["source_key"]): item
+            for item in popularity
+            if isinstance(item, dict) and item.get("source_key")
+        }
+        source_metrics = popularity_by_source.setdefault(
+            source_key,
+            {"source_key": source_key, "source_name": source_name},
+        )
+        source_metrics["source_name"] = source_name
+        source_metrics.update(metrics)
+        merged_popularity = list(popularity_by_source.values())
+        heat_score, heat_level, heat_data_available = calculate_heat(
+            merged_popularity,
+            len(json.loads(row["publisher_names"])),
+        )
+        conn.execute(
+            """
+            UPDATE stories
+            SET source_popularity = ?, heat_score = ?, heat_level = ?,
+                heat_data_available = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(merged_popularity, ensure_ascii=False),
+                heat_score,
+                heat_level,
+                int(heat_data_available),
+                story_id,
+            ),
+        )
+    return True
 
 
 def delete_stale_stories(
@@ -312,17 +496,6 @@ def _story_filter_clause(filters: dict[str, Any]) -> tuple[str, list[Any]]:
         )
         parameters.extend((pattern, pattern, pattern))
 
-    evidence_group = filters.get("evidence_group", "all")
-    if evidence_group == "verified":
-        conditions.append("s.evidence_status IN ('primary_confirmed', 'corroborated')")
-    elif evidence_group == "review":
-        conditions.append("s.evidence_status NOT IN ('primary_confirmed', 'corroborated')")
-
-    evidence_status = filters.get("evidence_status")
-    if evidence_status:
-        conditions.append("s.evidence_status = ?")
-        parameters.append(evidence_status)
-
     monitor = filters.get("monitor")
     if monitor:
         conditions.append(
@@ -330,8 +503,8 @@ def _story_filter_clause(filters: dict[str, Any]) -> tuple[str, list[Any]]:
         )
         parameters.append(monitor)
 
-    publisher = filters.get("publisher")
-    if publisher:
+    source = filters.get("source")
+    if source:
         conditions.append(
             """
             (
@@ -340,82 +513,23 @@ def _story_filter_clause(filters: dict[str, Any]) -> tuple[str, list[Any]]:
             )
             """
         )
-        parameters.extend((publisher, publisher))
+        parameters.extend((source, source))
 
-    date_field = "s.published_at" if filters.get("date_basis") == "published" else "s.first_seen_at"
-    if filters.get("date_after"):
-        conditions.append(f"{date_field} >= ?")
-        parameters.append(filters["date_after"])
-    if filters.get("date_before"):
-        conditions.append(f"{date_field} < ?")
-        parameters.append(filters["date_before"])
-    if filters.get("date_basis") == "published" and (
-        filters.get("date_after") or filters.get("date_before")
-    ):
-        conditions.append("s.published_at IS NOT NULL")
+    importance = filters.get("importance")
+    if importance:
+        conditions.append("s.importance_level = ?")
+        parameters.append(importance)
 
-    read_status = filters.get("read_status", "all")
-    if read_status in {"read", "unread"}:
-        read_condition = "n.read_at IS NULL" if read_status == "unread" else "n.read_at IS NOT NULL"
-        conditions.append(
-            f"""
-            EXISTS (
-                SELECT 1 FROM browser_notifications AS n
-                WHERE n.story_id = s.id AND {read_condition}
-            )
-            """
-        )
-
-    min_relevance = filters.get("min_relevance")
-    if min_relevance is not None:
-        conditions.append("s.relevance_score >= ?")
-        parameters.append(min_relevance)
-
-    min_confidence = filters.get("min_confidence")
-    if min_confidence is not None:
-        conditions.append("s.confidence_score >= ?")
-        parameters.append(min_confidence)
-
-    corroboration = filters.get("corroboration", "all")
-    if corroboration == "primary":
-        conditions.append("s.evidence_status = 'primary_confirmed'")
-    elif corroboration == "multiple":
-        conditions.append("json_array_length(s.publisher_names) >= 2")
-    elif corroboration == "single":
-        conditions.append(
-            "json_array_length(s.publisher_names) < 2 AND s.evidence_status != 'primary_confirmed'"
-        )
+    date_after = filters.get("date_after")
+    if date_after:
+        conditions.append("datetime(COALESCE(s.published_at, s.first_seen_at)) >= datetime(?)")
+        parameters.append(date_after)
 
     email_status = filters.get("email_status", "all")
     if email_status == "sent":
         conditions.append("s.notified_at IS NOT NULL")
     elif email_status == "unsent":
         conditions.append("s.notified_at IS NULL")
-
-    hotlist_source = filters.get("hotlist_source")
-    rank_max = filters.get("rank_max")
-    hot_value_min = filters.get("hot_value_min")
-    if hotlist_source:
-        metric_conditions = ["json_extract(metric.value, '$.source_key') = ?"]
-        metric_parameters: list[Any] = [hotlist_source]
-        if rank_max is not None:
-            metric_conditions.append(
-                "CAST(json_extract(metric.value, '$.rank') AS INTEGER) <= ?"
-            )
-            metric_parameters.append(rank_max)
-        if hot_value_min is not None:
-            metric_conditions.append(
-                "CAST(json_extract(metric.value, '$.hot_value') AS REAL) >= ?"
-            )
-            metric_parameters.append(hot_value_min)
-        conditions.append(
-            "EXISTS (SELECT 1 FROM json_each(s.source_popularity) AS metric WHERE "
-            + " AND ".join(metric_conditions)
-            + ")"
-        )
-        parameters.extend(metric_parameters)
-    elif rank_max is not None or hot_value_min is not None:
-        conditions.append("0")
 
     return (" AND ".join(conditions) if conditions else "1 = 1", parameters)
 
@@ -427,44 +541,20 @@ def search_stories(
     offset: int,
 ) -> tuple[list[dict[str, Any]], int]:
     where_clause, parameters = _story_filter_clause(filters)
-    sort_by = filters.get("sort_by", "published_at")
-    direction = "ASC" if filters.get("sort_direction") == "asc" else "DESC"
-    sort_parameters: list[Any] = []
-
-    if sort_by == "relevance_score":
-        order_clause = f"s.relevance_score {direction}"
-    elif sort_by == "source_count":
-        order_clause = f"json_array_length(s.publisher_names) {direction}"
-    elif sort_by == "evidence_status":
-        evidence_order = (
-            "CASE s.evidence_status "
-            "WHEN 'primary_confirmed' THEN 0 WHEN 'corroborated' THEN 1 "
-            "WHEN 'unverified' THEN 2 WHEN 'needs_review' THEN 3 "
-            "WHEN 'suspicious' THEN 4 ELSE 5 END"
-        )
-        order_clause = f"{evidence_order} {direction}"
-    elif sort_by == "popularity":
-        hotlist_source = filters.get("hotlist_source")
-        if hotlist_source == "baidu-hot":
-            value = (
-                "(SELECT CAST(json_extract(metric.value, '$.rank') AS INTEGER) "
-                "FROM json_each(s.source_popularity) AS metric "
-                "WHERE json_extract(metric.value, '$.source_key') = ? LIMIT 1)"
-            )
-            order_clause = f"({value}) IS NULL ASC, {value} ASC"
-            sort_parameters.extend((hotlist_source, hotlist_source))
-        elif hotlist_source == "toutiao-hot":
-            value = (
-                "(SELECT CAST(json_extract(metric.value, '$.hot_value') AS REAL) "
-                "FROM json_each(s.source_popularity) AS metric "
-                "WHERE json_extract(metric.value, '$.source_key') = ? LIMIT 1)"
-            )
-            order_clause = f"({value}) IS NULL ASC, {value} DESC"
-            sort_parameters.extend((hotlist_source, hotlist_source))
-        else:
-            raise ValueError("Popularity sorting requires a supported hot-list source.")
-    else:
-        order_clause = f"s.published_at IS NULL ASC, s.published_at {direction}"
+    sort_by = filters.get("sort_by", "heat_score")
+    sort_columns = {
+        "heat_score": "s.heat_score DESC",
+        "relevance_score": "s.relevance_score DESC",
+        "published_at": "s.published_at IS NULL ASC, s.published_at DESC",
+        "first_seen_at": "s.first_seen_at DESC",
+        "importance_level": (
+            "CASE s.importance_level WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+            "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END ASC"
+        ),
+    }
+    if sort_by not in sort_columns:
+        raise ValueError(f"Unsupported story sort field: {sort_by}")
+    order_clause = sort_columns[sort_by]
 
     with connection() as conn:
         total = int(
@@ -477,6 +567,8 @@ def search_stories(
             f"""
             SELECT s.id, s.unique_key, s.title, s.url, s.summary, s.published_at,
                    s.first_seen_at, s.relevance_score, s.confidence_score,
+                   s.importance_level, s.heat_score, s.heat_level,
+                   s.heat_data_available,
                    s.evidence_status, s.assessment_reason, s.source_names,
                    s.publisher_names, s.evidence_urls, s.matched_queries,
                    s.source_popularity, s.notified_at,
@@ -487,7 +579,7 @@ def search_stories(
             ORDER BY {order_clause}, s.first_seen_at DESC, s.id DESC
             LIMIT ? OFFSET ?
             """,
-            [*parameters, *sort_parameters, limit, offset],
+            [*parameters, limit, offset],
         ).fetchall()
     stories = _dict_rows(rows)
     for story in stories:
@@ -612,8 +704,11 @@ def upsert_story(
     evidence_urls: list[str],
     matched_queries: list[str],
     source_popularity: list[dict[str, Any]] | None = None,
+    importance_level: str = "medium",
 ) -> tuple[int, bool, bool]:
     source_popularity = source_popularity or []
+    if importance_level not in {"critical", "high", "medium", "low"}:
+        raise ValueError("importance_level must be critical, high, medium, or low.")
     with connection() as conn:
         existing = conn.execute(
             """
@@ -659,6 +754,21 @@ def upsert_story(
                     if isinstance(item, dict) and item.get("source_key")
                 }
             )
+            merged_popularity = list(popularity_by_source.values())
+            importance_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+            existing_story = conn.execute(
+                "SELECT importance_level FROM stories WHERE id = ?",
+                (existing["id"],),
+            ).fetchone()
+            stored_importance = str(existing_story["importance_level"])
+            merged_importance = min(
+                (stored_importance, importance_level),
+                key=lambda value: importance_order.get(value, 2),
+            )
+            heat_score, heat_level, heat_data_available = calculate_heat(
+                merged_popularity,
+                len(merged_publishers),
+            )
             conn.execute(
                 """
                 UPDATE stories SET title = ?, title_normalized = ?,
@@ -666,7 +776,9 @@ def upsert_story(
                     relevance_score = MAX(relevance_score, ?),
                     confidence_score = MAX(confidence_score, ?), evidence_status = ?,
                     assessment_reason = ?, source_names = ?, publisher_names = ?,
-                    evidence_urls = ?, matched_queries = ?, source_popularity = ?
+                    evidence_urls = ?, matched_queries = ?, source_popularity = ?,
+                    importance_level = ?, heat_score = ?, heat_level = ?,
+                    heat_data_available = ?
                 WHERE id = ?
                 """,
                 (
@@ -682,20 +794,29 @@ def upsert_story(
                     json.dumps(merged_publishers, ensure_ascii=False),
                     json.dumps(merged_evidence_urls, ensure_ascii=False),
                     json.dumps(merged_queries, ensure_ascii=False),
-                    json.dumps(list(popularity_by_source.values()), ensure_ascii=False),
+                    json.dumps(merged_popularity, ensure_ascii=False),
+                    merged_importance,
+                    heat_score,
+                    heat_level,
+                    int(heat_data_available),
                     existing["id"],
                 ),
             )
             return int(existing["id"]), existing["notified_at"] is not None, False
 
+        heat_score, heat_level, heat_data_available = calculate_heat(
+            source_popularity,
+            len(set(publisher_names)),
+        )
         cursor = conn.execute(
             """
             INSERT INTO stories (
                 unique_key, title, title_normalized, url, summary, published_at, first_seen_at,
-                relevance_score, confidence_score, evidence_status, assessment_reason,
+                relevance_score, confidence_score, importance_level, heat_score,
+                heat_level, heat_data_available, evidence_status, assessment_reason,
                 source_names, publisher_names, evidence_urls, matched_queries,
                 source_popularity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 unique_key,
@@ -707,6 +828,10 @@ def upsert_story(
                 utc_now(),
                 relevance_score,
                 confidence_score,
+                importance_level,
+                heat_score,
+                heat_level,
+                int(heat_data_available),
                 evidence_status,
                 assessment_reason,
                 json.dumps(source_names, ensure_ascii=False),

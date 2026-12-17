@@ -342,6 +342,201 @@ def test_robots_disallow_prevents_page_request():
     asyncio.run(run_test())
 
 
+def test_oschina_metrics_are_mapped_and_cached():
+    async def run_test():
+        requests: list[str] = []
+        collector = SourceCollector()
+
+        async def get_public_url(url: str) -> httpx.Response:
+            requests.append(url)
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "result": {
+                        "viewCount": 4465,
+                        "voteCount": 1,
+                        "collectCount": 2,
+                        "commentCount": 0,
+                    },
+                },
+            )
+
+        collector._get_public_url = get_public_url
+        try:
+            metrics = await collector.fetch_oschina_metrics(
+                "https://www.oschina.net/news/504301/example"
+            )
+            cached_metrics = await collector.fetch_oschina_metrics(
+                "https://www.oschina.net/news/504301/example"
+            )
+
+            assert metrics == {
+                "views": 4465,
+                "likes": 1,
+                "favorites": 2,
+                "comments": 0,
+            }
+            assert cached_metrics == metrics
+            assert len(requests) == 1
+            assert parse_qs(urlsplit(requests[0]).query) == {"id": ["504301"]}
+        finally:
+            await collector.close()
+
+    asyncio.run(run_test())
+
+
+def test_oschina_metrics_reject_non_article_urls():
+    async def run_test():
+        collector = SourceCollector()
+        try:
+            with pytest.raises(SourceError, match="OSChina article URL"):
+                await collector.fetch_oschina_metrics("https://example.com/news/1")
+        finally:
+            await collector.close()
+
+    asyncio.run(run_test())
+
+
+def test_candidate_payload_preserves_favorites_and_engagement_counts():
+    item = SourceItem(
+        "oschina-news",
+        "开源中国",
+        "AI 编程工具更新",
+        "https://www.oschina.net/news/504301/example",
+        "文章摘要",
+        None,
+        "开源中国",
+        False,
+        views=4465,
+        likes=1,
+        favorites=2,
+    )
+
+    candidate = HotspotScanner._candidate_payload(1, "AI 编程", [item])
+
+    assert candidate["sources"][0]["views"] == 4465
+    assert candidate["sources"][0]["likes"] == 1
+    assert candidate["sources"][0]["favorites"] == 2
+
+
+def test_scan_persists_oschina_engagement_metrics(
+    temporary_database,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def run_test():
+        database.add_monitor("AI 编程", "topic")
+        requested_urls: list[str] = []
+
+        async def collect(_monitors, *, force=False):
+            return [
+                SourceResult(
+                    "oschina-news",
+                    "开源中国",
+                    [
+                        SourceItem(
+                            "oschina-news",
+                            "开源中国",
+                            "AI 编程工具更新",
+                            "https://www.oschina.net/news/504301/example",
+                            "新工具已发布。",
+                            datetime.now(timezone.utc).isoformat(),
+                            "开源中国",
+                            False,
+                        )
+                    ],
+                )
+            ]
+
+        async def assess(_candidates):
+            return {
+                1: {
+                    "relevant": True,
+                    "relevance_score": 0.9,
+                    "confidence_score": 0.7,
+                    "evidence_status": "unverified",
+                    "importance_level": "medium",
+                    "summary": "AI 编程工具更新。",
+                    "rationale": "单一来源。",
+                }
+            }
+
+        async def fetch_metrics(url):
+            requested_urls.append(url)
+            return {"views": 4465, "likes": 1, "favorites": 2}
+
+        monkeypatch.setattr(scanner_module, "assess_candidates", assess)
+        scanner = HotspotScanner()
+        scanner.collector.collect = collect
+        scanner.collector.fetch_oschina_metrics = fetch_metrics
+        try:
+            await scanner.scan_all()
+        finally:
+            await scanner.close()
+
+        story = database.list_stories()[0]
+        popularity = story["source_popularity"][0]
+        assert requested_urls == [
+            "https://www.oschina.net/news/504301/example"
+        ]
+        assert popularity["views"] == 4465
+        assert popularity["likes"] == 1
+        assert popularity["favorites"] == 2
+        assert story["heat_data_available"] == 1
+        assert story["heat_level"] == 2
+
+    asyncio.run(run_test())
+
+
+def test_scan_backfills_oschina_metrics_for_saved_stories(
+    temporary_database,
+):
+    database.upsert_story(
+        unique_key="https://www.oschina.net/news/504286",
+        title="phimint 发布 AI 编程更新",
+        url="https://www.oschina.net/news/504286",
+        summary="更新摘要。",
+        published_at=datetime.now(timezone.utc).isoformat(),
+        relevance_score=0.9,
+        confidence_score=0.7,
+        evidence_status="unverified",
+        assessment_reason="单一来源。",
+        source_names=["开源中国"],
+        publisher_names=["开源中国"],
+        evidence_urls=["https://www.oschina.net/news/504286"],
+        matched_queries=["AI 编程"],
+    )
+
+    async def run_test():
+        scanner = HotspotScanner()
+        requested_urls: list[str] = []
+
+        async def collect(_monitors, *, force=False):
+            return []
+
+        async def fetch_metrics(url):
+            requested_urls.append(url)
+            return {"views": 4465, "likes": 1, "favorites": 2}
+
+        scanner.collector.collect = collect
+        scanner.collector.fetch_oschina_metrics = fetch_metrics
+        try:
+            await scanner.scan_all()
+        finally:
+            await scanner.close()
+
+        story = database.list_stories()[0]
+        popularity = story["source_popularity"][0]
+        assert requested_urls == ["https://www.oschina.net/news/504286"]
+        assert popularity["views"] == 4465
+        assert popularity["likes"] == 1
+        assert popularity["favorites"] == 2
+        assert story["heat_data_available"] == 1
+        assert story["heat_score"] > 0
+
+    asyncio.run(run_test())
+
+
 def test_source_health_marks_failure_after_three_attempts_and_recovers(
     temporary_database,
 ):
@@ -579,7 +774,7 @@ def test_delete_stale_stories_rejects_nonpositive_retention(
         database.delete_stale_stories(retention_days=0)
 
 
-def test_story_search_filters_sorts_and_paginates(temporary_database):
+def test_story_search_heat_importance_filters_sorts_and_paginates(temporary_database):
     base = {
         "summary": "A concise update.",
         "url": "https://example.com/story",
@@ -592,142 +787,125 @@ def test_story_search_filters_sorts_and_paginates(temporary_database):
         "evidence_urls": ["https://example.com/story"],
         "matched_queries": ["AI"],
     }
-    older_id, _, _ = database.upsert_story(
-        unique_key="https://example.com/older",
-        title="GPT older release",
+    critical_id, _, _ = database.upsert_story(
+        unique_key="https://example.com/critical",
+        title="GPT critical update",
         published_at="2026-12-10T10:00:00+00:00",
+        importance_level="critical",
         source_popularity=[
-            {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 3},
-            {
-                "source_key": "toutiao-hot",
-                "source_name": "今日头条热榜",
-                "hot_value": 900,
-            },
+            {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 30},
         ],
-        **{**base, "url": "https://example.com/older"},
+        **{
+            **base,
+            "url": "https://example.com/critical",
+            "source_names": ["Source A"],
+            "publisher_names": ["Publisher A"],
+        },
     )
     newer_id, _, _ = database.upsert_story(
         unique_key="https://example.com/newer",
         title="GPT newer release",
         published_at="2026-12-14T10:00:00+00:00",
+        importance_level="high",
         relevance_score=0.95,
         evidence_status="unverified",
-        source_names=["今日头条热榜"],
+        source_names=["Source B"],
         publisher_names=["Publisher C"],
         matched_queries=["AI"],
         evidence_urls=["https://example.com/newer"],
         source_popularity=[
             {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 1},
-            {
-                "source_key": "toutiao-hot",
-                "source_name": "今日头条热榜",
-                "hot_value": 2000,
-            },
         ],
         assessment_reason="One report.",
         summary="A newer update.",
         url="https://example.com/newer",
         confidence_score=0.9,
     )
-    older_notification = next(
-        notification
-        for notification in database.list_browser_notifications()
-        if notification["story_id"] == older_id
-    )
-    database.mark_browser_notification_read(older_notification["id"])
-    database.mark_story_notified(older_id)
+    with database.connection() as conn:
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            ("2026-12-15T10:00:00+00:00", critical_id),
+        )
+        conn.execute(
+            "UPDATE stories SET first_seen_at = ? WHERE id = ?",
+            ("2026-12-14T10:00:00+00:00", newer_id),
+        )
+    database.mark_story_notified(critical_id)
 
     stories, total = database.search_stories(
-        {
-            "search": "gpt",
-            "sort_by": "published_at",
-            "sort_direction": "desc",
-        },
+        {"search": "gpt", "sort_by": "published_at"},
         limit=1,
         offset=0,
     )
     assert total == 2
     assert [story["id"] for story in stories] == [newer_id]
-    assert stories[0]["is_read"] is False
 
-    read_and_emailed, read_total = database.search_stories(
-        {
-            "read_status": "read",
-            "email_status": "sent",
-            "sort_by": "published_at",
-            "sort_direction": "desc",
-        },
+    heat_sorted, heat_total = database.search_stories(
+        {"sort_by": "heat_score"},
         limit=10,
         offset=0,
     )
-    assert read_total == 1
-    assert read_and_emailed[0]["id"] == older_id
+    assert heat_total == 2
+    assert [story["id"] for story in heat_sorted] == [newer_id, critical_id]
+    assert heat_sorted[0]["heat_level"] == 4
+    assert heat_sorted[0]["heat_data_available"] == 1
 
-    high_confidence, confidence_total = database.search_stories(
-        {
-            "min_confidence": 0.8,
-            "date_basis": "published",
-            "date_after": "2026-12-12T00:00:00+00:00",
-            "sort_by": "published_at",
-            "sort_direction": "desc",
-        },
+    relevance_sorted, _ = database.search_stories(
+        {"sort_by": "relevance_score"},
         limit=10,
         offset=0,
     )
-    assert confidence_total == 1
-    assert high_confidence[0]["id"] == newer_id
+    assert [story["id"] for story in relevance_sorted] == [newer_id, critical_id]
 
-    multiple_publishers, filtered_total = database.search_stories(
-        {
-            "corroboration": "multiple",
-            "evidence_group": "all",
-            "sort_by": "relevance_score",
-            "sort_direction": "desc",
-        },
+    importance_sorted, _ = database.search_stories(
+        {"sort_by": "importance_level"},
+        limit=10,
+        offset=0,
+    )
+    assert [story["id"] for story in importance_sorted] == [critical_id, newer_id]
+
+    discovered_sorted, _ = database.search_stories(
+        {"sort_by": "first_seen_at"},
+        limit=10,
+        offset=0,
+    )
+    assert [story["id"] for story in discovered_sorted] == [critical_id, newer_id]
+
+    filtered, filtered_total = database.search_stories(
+        {"source": "Source A", "importance": "critical", "email_status": "sent"},
         limit=10,
         offset=0,
     )
     assert filtered_total == 1
-    assert multiple_publishers[0]["id"] == older_id
+    assert filtered[0]["id"] == critical_id
 
-    hotlist, hotlist_total = database.search_stories(
-        {
-            "hotlist_source": "baidu-hot",
-            "sort_by": "popularity",
-            "sort_direction": "desc",
-        },
-        limit=10,
-        offset=0,
-    )
-    assert hotlist_total == 2
-    assert [story["id"] for story in hotlist] == [newer_id, older_id]
-    assert hotlist[0]["source_popularity"][0]["rank"] == 1
 
-    rank_filtered, rank_total = database.search_stories(
-        {
-            "hotlist_source": "baidu-hot",
-            "rank_max": 1,
-            "sort_by": "published_at",
-            "sort_direction": "desc",
-        },
-        limit=10,
-        offset=0,
+def test_calculate_heat_uses_available_signals_and_four_levels():
+    hottest, hottest_level, has_metrics = database.calculate_heat(
+        [{"source_key": "baidu-hot", "rank": 1}],
+        1,
     )
-    assert rank_total == 1
-    assert rank_filtered[0]["id"] == newer_id
+    coldest, coldest_level, no_metrics = database.calculate_heat([], 1)
+    interaction_heat, _, interaction_data = database.calculate_heat(
+        [{"likes": 100_000, "shares": 5_000, "views": 2_000_000}],
+        1,
+    )
+    moderate_engagement, moderate_level, moderate_data = database.calculate_heat(
+        [{"likes": 1, "favorites": 2, "views": 4465}],
+        1,
+    )
 
-    toutiao_hotlist, toutiao_total = database.search_stories(
-        {
-            "hotlist_source": "toutiao-hot",
-            "hot_value_min": 1500,
-            "sort_by": "popularity",
-            "sort_direction": "desc",
-        },
-        limit=10,
-        offset=0,
-    )
-    assert toutiao_total == 1
-    assert toutiao_hotlist[0]["id"] == newer_id
+    assert hottest == 80
+    assert hottest_level == 4
+    assert has_metrics is True
+    assert coldest == 0
+    assert coldest_level == 1
+    assert no_metrics is False
+    assert interaction_heat > 0
+    assert interaction_data is True
+    assert moderate_engagement > 0
+    assert moderate_level == 2
+    assert moderate_data is True
 
 
 def test_story_popularity_is_merged_by_source_key(temporary_database):
@@ -789,6 +967,7 @@ def test_siliconflow_demotes_uncorroborated_model_claim(monkeypatch: pytest.Monk
                     "relevance_score": 0.9,
                     "confidence_score": 0.95,
                     "evidence_status": "corroborated",
+                    "importance_level": "high",
                     "summary": "模型更新",
                     "rationale": "模型认为多源支持",
                 }
@@ -833,6 +1012,7 @@ def test_siliconflow_demotes_uncorroborated_model_claim(monkeypatch: pytest.Monk
     result = asyncio.run(siliconflow.assess_candidates([candidate]))
 
     assert result[1]["evidence_status"] == "unverified"
+    assert result[1]["importance_level"] == "high"
     assert result[1]["rationale"] == "独立发布方不足两家，暂不能视为多源佐证。"
     assert sent_request["url"] == "https://api.siliconflow.cn/v1/chat/completions"
     assert sent_request["headers"]["Authorization"] == "Bearer test-key"
@@ -1010,6 +1190,7 @@ def test_scan_sends_a_qualifying_email_only_once(
                     "relevance_score": 0.91,
                     "confidence_score": 0.88,
                     "evidence_status": "corroborated",
+                    "importance_level": "high",
                     "summary": "AI 编程工具更新已发布。",
                     "rationale": "两个独立发布方提供了相符报道。",
                 }
@@ -1089,6 +1270,7 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
 
             overview = await client.get("/api/overview")
             assert overview.status_code == 200
+            assert overview.json()["story_page_size"] == 10
             assert overview.json()["siliconflow_configured"] is False
             assert overview.json()["smtp_configured"] is False
             sources = overview.json()["sources"]
@@ -1115,6 +1297,7 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
                 relevance_score=0.8,
                 confidence_score=0.8,
                 evidence_status="unverified",
+                importance_level="critical",
                 assessment_reason="Test",
                 source_names=["Test source"],
                 publisher_names=["Test publisher"],
@@ -1126,34 +1309,21 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
                 params={"sort_by": "popularity"},
             )
             assert invalid_popularity.status_code == 422
-            incomplete_custom_range = await client.get(
-                "/api/overview",
-                params={"time_range": "custom"},
-            )
-            assert incomplete_custom_range.status_code == 422
-            reversed_custom_range = await client.get(
-                "/api/overview",
-                params={
-                    "time_range": "custom",
-                    "date_from": "2026-12-15",
-                    "date_to": "2026-12-14",
-                },
-            )
-            assert reversed_custom_range.status_code == 422
-
             paginated = await client.get(
                 "/api/overview",
                 params={
                     "search": "API notification",
-                    "sort_by": "relevance_score",
+                    "sort_by": "importance_level",
                     "page": 1,
                     "page_size": 1,
+                    "importance": "critical",
                 },
             )
             assert paginated.status_code == 200
             assert paginated.json()["story_total"] == 1
             assert paginated.json()["story_page_count"] == 1
             assert len(paginated.json()["stories"]) == 1
+            assert paginated.json()["stories"][0]["importance_level"] == "critical"
 
             notifications = await client.get("/api/overview")
             notification = notifications.json()["browser_notifications"][0]

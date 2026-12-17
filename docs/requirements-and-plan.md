@@ -53,11 +53,13 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 
 ### Story search, filtering, and sorting
 
-- Place search above the story list and put quick filters and sorting directly below it in the feed toolbar; keep advanced filters expandable.
-- Filter by evidence status, monitor query, source/publisher, time range and date basis, read state, relevance/confidence thresholds, corroboration, and email delivery status.
-- Sort by publication time, AI relevance, publisher count, evidence strength, or hot-list popularity.
-- Apply search, filters, sorting, and pagination on the server so results are not limited to the first 60 records held in the browser.
-- Persist Baidu rank and Toutiao hot value as structured, per-source story metrics. Popularity filtering and sorting must select one hot-list source; do not compare raw scores across different sources.
+- Place search above the story list and put only the agreed filters and sorting directly below it; do not expose advanced filters.
+- Filter by source/publisher, AI-assessed importance, matched monitor, time range, and email delivery status.
+- Sort by aggregate heat, AI relevance, publication time, discovery time, or AI-assessed importance. Keep each ordering direction fixed: high-to-low for scores/importance and newest-first for dates.
+- Apply search, filters, sorting, and pagination on the server.
+- Persist Baidu rank, Toutiao hot value, and any actual engagement counts as structured, per-source story metrics. For OSCHINA articles, collect public view, vote/like, favorite, and comment counts from its article-detail API, with per-host pacing and cached results; backfill up to three saved stories without metrics per scan. Do not invent likes, shares, views, or ratings when the source does not provide them. Show that heat is an estimate based on available signals and cross-publisher coverage when engagement metrics are unavailable.
+- Display available source-specific likes, favorites, and views next to each story's source links. Heat levels use relaxed thresholds: level 1 below 10, level 2 from 10 to 24, level 3 from 25 to 49, and level 4 at 50 or above.
+- Display a four-level, color-coded flame and the 0–100 aggregate heat score on every story. AI importance uses critical/high/medium/low levels.
 
 ### Story retention
 
@@ -120,6 +122,7 @@ Create a distinctive “Signal Harbor” newsroom console rather than a generic 
 - AI output distinguishes corroborated information from single-source/unverified claims; failures are visible and never produce success-shaped verification.
 - A matching, corroborated, previously unnotified story produces one email; repeated scans do not send it again.
 - The story feed supports server-side filtering, the confirmed sort options, and pagination; hot-list metrics are ranked only within their own source.
+- Every story displays a four-level heat indicator with an honest explanation of which source signals are available; AI importance is filterable and sortable.
 - Stale stories are removed on startup and during scans according to both discovery and known publication times.
 - The dashboard is usable at desktop and mobile widths and includes loading, empty, and error states.
 - Automated tests pass without real SiliconFlow or SMTP credentials.

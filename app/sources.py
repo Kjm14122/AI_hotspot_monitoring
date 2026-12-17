@@ -45,6 +45,13 @@ class SourceItem:
     is_primary: bool
     hotlist_rank: int | None = None
     hot_value: float | None = None
+    views: int | None = None
+    likes: int | None = None
+    favorites: int | None = None
+    shares: int | None = None
+    comments: int | None = None
+    rating: float | None = None
+    rating_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +143,7 @@ class SourceCollector:
         self._robots: dict[str, RobotFileParser] = {}
         self._last_request_at: dict[str, float] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
+        self._oschina_metrics: dict[str, dict[str, int]] = {}
         self._client = httpx.AsyncClient(
             timeout=settings.fetch_timeout_seconds,
             follow_redirects=False,
@@ -147,6 +155,56 @@ class SourceCollector:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    async def fetch_oschina_metrics(self, article_url: str) -> dict[str, int]:
+        parsed_url = urlsplit(article_url)
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname not in {"oschina.net", "www.oschina.net"}
+        ):
+            raise SourceError("OSChina metrics require an OSChina article URL")
+        match = re.match(r"/news/(\d+)(?:/|$)", parsed_url.path)
+        if not match:
+            raise SourceError("OSChina article URL has no numeric article ID")
+
+        article_id = match.group(1)
+        if article_id in self._oschina_metrics:
+            return dict(self._oschina_metrics[article_id])
+
+        metrics_url = (
+            "https://apiv1.oschina.net/oschinapi/new/detail?"
+            f"{urlencode({'id': article_id})}"
+        )
+        try:
+            response = await self._get_public_url(metrics_url)
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise SourceError(f"OSChina metrics request failed: {exc}") from exc
+
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            raise SourceError("OSChina metrics API returned an unsuccessful response")
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            raise SourceError("OSChina metrics API response has no article details")
+
+        metrics: dict[str, int] = {}
+        for field, api_field in (
+            ("views", "viewCount"),
+            ("likes", "voteCount"),
+            ("favorites", "collectCount"),
+            ("comments", "commentCount"),
+        ):
+            value = result.get(api_field)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise SourceError(
+                    f"OSChina metrics API returned an invalid {api_field}"
+                )
+            metrics[field] = value
+
+        self._oschina_metrics[article_id] = metrics
+        return dict(metrics)
 
     @staticmethod
     def _user_agent() -> str:

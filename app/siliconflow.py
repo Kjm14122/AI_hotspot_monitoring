@@ -35,10 +35,13 @@ when a supplied first-party official source directly supports the reported annou
 corroborated only when at least two genuinely distinct publishers independently support the same
 claim; do not count syndicated copies or multiple pages from one publisher as independent.
 Use suspicious for apparent fabrication or materially contradictory evidence. Return concise Chinese
-summaries and rationales. Scores must be numbers from 0 to 1.
+summaries and rationales. Scores must be numbers from 0 to 1. Assign an importance_level:
+critical for urgent, broad-impact developments; high for substantial developments; medium for
+useful but limited updates; low for minor or niche items. Judge importance, not popularity.
 Return a JSON object with an "assessments" array. Each array item must include integer candidate_id,
 boolean relevant, numeric relevance_score and confidence_score, evidence_status (one of
-primary_confirmed, corroborated, unverified, suspicious), and string summary and rationale.
+primary_confirmed, corroborated, unverified, suspicious), importance_level (one of critical,
+high, medium, low), and string summary and rationale.
 Do not wrap the JSON in markdown fences."""
 
 
@@ -144,6 +147,7 @@ async def assess_candidates(
             relevant = item["relevant"]
             raw_summary = item["summary"]
             raw_rationale = item["rationale"]
+            importance_level = item["importance_level"]
             if (
                 isinstance(raw_candidate_id, bool)
                 or not isinstance(raw_candidate_id, int)
@@ -153,12 +157,14 @@ async def assess_candidates(
                 or not isinstance(raw_confidence, (int, float))
                 or not isinstance(raw_summary, str)
                 or not isinstance(raw_rationale, str)
+                or not isinstance(importance_level, str)
             ):
                 raise TypeError("assessment values have invalid types")
             candidate_id = raw_candidate_id
             relevance_score = float(raw_relevance)
             confidence_score = float(raw_confidence)
             evidence_status = str(item["evidence_status"])
+            importance_level = importance_level.strip().lower()
             summary = raw_summary.strip()
             rationale = raw_rationale.strip()
         except (KeyError, TypeError, ValueError) as exc:
@@ -169,6 +175,7 @@ async def assess_candidates(
             or candidate_id in assessments
             or not isinstance(relevant, bool)
             or evidence_status not in EVIDENCE_STATUSES
+            or importance_level not in {"critical", "high", "medium", "low"}
             or not math.isfinite(relevance_score)
             or not math.isfinite(confidence_score)
             or not 0 <= relevance_score <= 1
@@ -199,6 +206,7 @@ async def assess_candidates(
             "relevant": relevant,
             "relevance_score": relevance_score,
             "confidence_score": confidence_score,
+            "importance_level": importance_level,
             "evidence_status": evidence_status,
             "summary": summary[:1200],
             "rationale": rationale[:1200],

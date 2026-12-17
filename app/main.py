@@ -4,7 +4,7 @@ import asyncio
 import re
 import sqlite3
 from contextlib import asynccontextmanager, suppress
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, status
@@ -89,93 +89,33 @@ async def overview(
     request: Request,
     search: str = Query("", max_length=200),
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(10, ge=1, le=100),
     sort_by: Literal[
-        "published_at", "relevance_score", "source_count", "evidence_status", "popularity"
-    ] = "published_at",
-    sort_direction: Literal["asc", "desc"] = "desc",
-    evidence_group: Literal["all", "verified", "review"] = "all",
-    evidence_status: Literal[
-        "primary_confirmed", "corroborated", "unverified", "suspicious", "needs_review"
-    ] | None = None,
+        "heat_score", "relevance_score", "published_at", "first_seen_at", "importance_level"
+    ] = "heat_score",
     monitor: str | None = Query(None, max_length=100),
-    publisher: str | None = Query(None, max_length=200),
-    time_range: Literal["all", "24h", "7d", "30d", "custom"] = "all",
-    date_basis: Literal["published", "discovered"] = "published",
-    date_from: date | None = None,
-    date_to: date | None = None,
-    timezone_offset_minutes: int = Query(0, ge=-840, le=840),
-    read_status: Literal["all", "unread", "read"] = "all",
-    min_relevance: float = Query(0, ge=0, le=1),
-    min_confidence: float = Query(0, ge=0, le=1),
-    corroboration: Literal["all", "primary", "multiple", "single"] = "all",
+    source: str | None = Query(None, max_length=200),
+    importance: Literal["critical", "high", "medium", "low"] | None = None,
+    time_range: Literal["all", "24h", "7d", "30d"] = "all",
     email_status: Literal["all", "sent", "unsent"] = "all",
-    hotlist_source: Literal["baidu-hot", "toutiao-hot"] | None = None,
-    rank_max: int | None = Query(None, ge=1, le=1000),
-    hot_value_min: float | None = Query(None, ge=0),
 ) -> dict[str, object]:
     scanner: HotspotScanner = request.app.state.scanner
     date_after: str | None = None
-    date_before: str | None = None
     if time_range in {"24h", "7d", "30d"}:
         hours = {"24h": 24, "7d": 24 * 7, "30d": 24 * 30}[time_range]
         date_after = (
             datetime.now(timezone.utc) - timedelta(hours=hours)
         ).isoformat(timespec="seconds")
-    elif time_range == "custom":
-        if date_from and date_to and date_from > date_to:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="开始日期不能晚于结束日期。",
-            )
-        if not date_from and not date_to:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="自定义时间范围至少需要填写一个日期。",
-            )
-        if date_from:
-            date_after = datetime.combine(
-                date_from,
-                datetime.min.time(),
-                tzinfo=timezone(timedelta(minutes=timezone_offset_minutes)),
-            ).astimezone(timezone.utc).isoformat(timespec="seconds")
-        if date_to:
-            date_before = datetime.combine(
-                date_to + timedelta(days=1),
-                datetime.min.time(),
-                tzinfo=timezone(timedelta(minutes=timezone_offset_minutes)),
-            ).astimezone(timezone.utc).isoformat(timespec="seconds")
-    if (rank_max is not None or hot_value_min is not None) and not hotlist_source:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="热榜名次或热度筛选需要先选择一个热榜来源。",
-        )
-    if sort_by == "popularity" and not hotlist_source:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="热度排序需要先选择一个热榜来源；不同平台的热度不跨来源比较。",
-        )
 
     stories, story_total = database.search_stories(
         {
             "search": search,
-            "evidence_group": evidence_group,
-            "evidence_status": evidence_status,
             "monitor": monitor,
-            "publisher": publisher,
-            "date_basis": date_basis,
+            "source": source,
+            "importance": importance,
             "date_after": date_after,
-            "date_before": date_before,
-            "read_status": read_status,
-            "min_relevance": min_relevance,
-            "min_confidence": min_confidence,
-            "corroboration": corroboration,
             "email_status": email_status,
-            "hotlist_source": hotlist_source,
-            "rank_max": rank_max,
-            "hot_value_min": hot_value_min,
             "sort_by": sort_by,
-            "sort_direction": sort_direction,
         },
         limit=page_size,
         offset=(page - 1) * page_size,

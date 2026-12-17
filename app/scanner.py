@@ -6,6 +6,7 @@ import smtplib
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from app import database
 from app.config import settings
@@ -14,6 +15,7 @@ from app.siliconflow import SiliconFlowError, assess_candidates
 from app.sources import (
     STATIC_SOURCE_KEYS,
     SourceCollector,
+    SourceError,
     SourceItem,
     SourceResult,
     is_fresh,
@@ -22,6 +24,7 @@ from app.database import matches_query, normalized_title
 
 logger = logging.getLogger(__name__)
 MAX_CANDIDATES_PER_MONITOR = 18
+MAX_OSCHINA_BACKFILLS_PER_SCAN = 3
 ALERT_CONFIDENCE_THRESHOLD = 0.8
 ALERT_RELEVANCE_THRESHOLD = 0.65
 ALERTABLE_EVIDENCE = {"primary_confirmed", "corroborated"}
@@ -62,6 +65,7 @@ class HotspotScanner:
             monitors = [monitor for monitor in database.list_monitors() if monitor["enabled"]]
             try:
                 database.delete_stale_stories()
+                await self._refresh_stored_oschina_metrics()
                 source_results = await self.collector.collect(monitors, force=force)
                 definitions = {
                     definition.key: definition
@@ -114,6 +118,21 @@ class HotspotScanner:
                             continue
 
                         evidence = candidate["sources"]
+                        for item in evidence:
+                            if item["source_key"] != "oschina-news":
+                                continue
+                            try:
+                                item.update(
+                                    await self.collector.fetch_oschina_metrics(
+                                        str(item["url"])
+                                    )
+                                )
+                            except SourceError as exc:
+                                logger.warning(
+                                    "OSChina engagement metrics unavailable for %s: %s",
+                                    item["url"],
+                                    exc,
+                                )
                         first = evidence[0]
                         story_data: dict[str, Any] = {
                             "title": candidate["title"],
@@ -122,6 +141,7 @@ class HotspotScanner:
                             "published_at": candidate["published_at"],
                             "relevance_score": assessment["relevance_score"],
                             "confidence_score": assessment["confidence_score"],
+                            "importance_level": assessment["importance_level"],
                             "evidence_status": assessment["evidence_status"],
                             "assessment_reason": assessment["rationale"],
                             "source_names": sorted(
@@ -148,10 +168,25 @@ class HotspotScanner:
                                         if item["hot_value"] is not None
                                         else {}
                                     ),
+                                    **{
+                                        name: item[name]
+                                        for name in (
+                                            "views", "likes", "favorites", "shares",
+                                            "comments", "rating", "rating_count",
+                                        )
+                                        if item.get(name) is not None
+                                    },
                                 }
                                 for item in evidence
                                 if item["hotlist_rank"] is not None
                                 or item["hot_value"] is not None
+                                or any(
+                                    item.get(name) is not None
+                                    for name in (
+                                        "views", "likes", "favorites", "shares",
+                                        "comments", "rating", "rating_count",
+                                    )
+                                )
                             ],
                         }
                         story_id, already_notified, _ = database.upsert_story(
@@ -194,6 +229,58 @@ class HotspotScanner:
             except asyncio.CancelledError:
                 database.update_scan_state("failed", error="Scan was cancelled.")
                 raise
+
+    async def _refresh_stored_oschina_metrics(self) -> None:
+        attempted_count = 0
+        metric_names = ("views", "likes", "favorites", "shares", "comments")
+        for story in database.list_stories(limit=500):
+            if attempted_count >= MAX_OSCHINA_BACKFILLS_PER_SCAN:
+                break
+
+            oschina_metrics = next(
+                (
+                    item
+                    for item in story["source_popularity"]
+                    if item.get("source_key") == "oschina-news"
+                ),
+                {},
+            )
+            if any(oschina_metrics.get(name) is not None for name in metric_names):
+                continue
+
+            article_url = next(
+                (
+                    url
+                    for url in story["evidence_urls"]
+                    if urlsplit(url).scheme == "https"
+                    and urlsplit(url).hostname
+                    in {"oschina.net", "www.oschina.net"}
+                ),
+                None,
+            )
+            if not article_url:
+                continue
+
+            attempted_count += 1
+            try:
+                metrics = await self.collector.fetch_oschina_metrics(article_url)
+            except SourceError as exc:
+                logger.warning(
+                    "OSChina engagement backfill unavailable for %s: %s",
+                    article_url,
+                    exc,
+                )
+                continue
+            if metrics and database.update_story_source_popularity(
+                int(story["id"]),
+                "oschina-news",
+                "开源中国",
+                metrics,
+            ):
+                logger.info(
+                    "Backfilled OSChina engagement metrics for story %s",
+                    story["id"],
+                )
 
     @staticmethod
     def _candidate_groups(
@@ -245,6 +332,13 @@ class HotspotScanner:
                 "unique_key": item.url,
                 "hotlist_rank": item.hotlist_rank,
                 "hot_value": item.hot_value,
+                "views": item.views,
+                "likes": item.likes,
+                "favorites": item.favorites,
+                "shares": item.shares,
+                "comments": item.comments,
+                "rating": item.rating,
+                "rating_count": item.rating_count,
             }
             for item in items
         ]
