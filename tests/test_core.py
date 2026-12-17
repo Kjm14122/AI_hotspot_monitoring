@@ -40,6 +40,16 @@ def temporary_database(monkeypatch: pytest.MonkeyPatch, tmp_path):
     return tmp_path / "signal-harbor.sqlite3"
 
 
+@pytest.fixture(autouse=True)
+def prevent_live_query_expansion_during_unit_tests(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def no_expansions(_queries):
+        return {}
+
+    monkeypatch.setattr(scanner_module, "expand_queries", no_expansions)
+
+
 def test_feed_parser_keeps_provenance_and_strips_markup():
     xml = """<?xml version="1.0"?>
     <rss version="2.0"><channel><title>Fixture</title><item>
@@ -574,6 +584,38 @@ def test_candidate_groups_match_domestic_keywords_and_monitor_specific_items():
     }
 
 
+def test_candidate_groups_match_expanded_query_without_literal_original_terms():
+    expanded_match = SourceItem(
+        "ai_hot",
+        "AI HOT",
+        "OpenAI introduces GPT-5.3-Codex for software engineering",
+        "https://news.example/codex",
+        "A new coding agent model is released.",
+        None,
+        "OpenAI",
+        False,
+    )
+    unrelated = SourceItem(
+        "ai_hot",
+        "AI HOT",
+        "Apple unveils the latest iPhone model",
+        "https://news.example/iphone",
+        "The phone adds a camera sensor.",
+        None,
+        "Apple",
+        False,
+    )
+
+    groups = HotspotScanner._candidate_groups(
+        1,
+        "AI 编程代理",
+        [SourceResult("ai_hot", "AI HOT", [expanded_match, unrelated])],
+        expanded_queries=["GPT-5.3-Codex"],
+    )
+
+    assert [group[0].url for group in groups] == ["https://news.example/codex"]
+
+
 def test_candidate_groups_match_codex_version_on_official_feed():
     official = SourceItem(
         "openai-news",
@@ -795,6 +837,7 @@ def test_scan_persists_oschina_engagement_metrics(
             ]
 
         async def assess(_candidates):
+            assert _candidates[0]["expanded_queries"] == ["AI 编程工具"]
             return {
                 1: {
                     "relevant": True,
@@ -812,6 +855,11 @@ def test_scan_persists_oschina_engagement_metrics(
             return {"views": 4465, "likes": 1, "favorites": 2}
 
         monkeypatch.setattr(scanner_module, "assess_candidates", assess)
+        monkeypatch.setattr(
+            scanner_module,
+            "expand_queries",
+            lambda _queries: asyncio.sleep(0, result={1: ["AI 编程工具"]}),
+        )
         scanner = HotspotScanner()
         scanner.collector.collect = collect
         scanner.collector.fetch_oschina_metrics = fetch_metrics
@@ -1365,6 +1413,59 @@ def test_siliconflow_demotes_uncorroborated_model_claim(monkeypatch: pytest.Monk
     assert sent_request["json"]["model"] == "deepseek-ai/DeepSeek-V4-Flash"
     assert sent_request["json"]["response_format"] == {"type": "json_object"}
     assert sent_request["json"]["stream"] is False
+
+
+def test_siliconflow_query_expansion_validates_and_deduplicates_output(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def request_completion(*_args, **_kwargs):
+        return json.dumps(
+            {
+                "queries": [
+                    {
+                        "query_id": 7,
+                        "expanded_queries": [
+                            "GPT-5.3-Codex",
+                            " GPT-5.3-Codex ",
+                            "AI coding agent",
+                            "Codex 5.3",
+                        ],
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(siliconflow, "_request_completion", request_completion)
+
+    expanded = asyncio.run(
+        siliconflow.expand_queries(
+            [{"query_id": 7, "query": "Codex 5.3"}]
+        )
+    )
+
+    assert expanded == {7: ["GPT-5.3-Codex", "AI coding agent"]}
+
+
+def test_relevance_evaluation_cases_cover_paraphrase_and_false_positive_ranges():
+    from tests.evaluate_relevance import evaluate_case, load_cases
+
+    cases = load_cases()
+    assert len(cases) >= 5
+    assert any(case["expected_relevant"] for case in cases)
+    assert any(not case["expected_relevant"] for case in cases)
+
+    for case in cases:
+        result = evaluate_case(
+            case,
+            {
+                "relevant": case["expected_relevant"],
+                "relevance_score": (
+                    case["min_relevance_score"] + case["max_relevance_score"]
+                )
+                / 2,
+            },
+        )
+        assert result["passed"], case["case_id"]
 
 
 def test_siliconflow_requires_api_key(monkeypatch: pytest.MonkeyPatch):

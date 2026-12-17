@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from app import database
 from app.config import settings
 from app.notifier import EmailNotConfigured, send_story_email
-from app.siliconflow import SiliconFlowError, assess_candidates
+from app.siliconflow import SiliconFlowError, assess_candidates, expand_queries
 from app.sources import (
     STATIC_SOURCE_KEYS,
     SourceCollector,
@@ -85,19 +85,42 @@ class HotspotScanner:
                     if result.error:
                         errors.append(result.error)
 
+                try:
+                    expanded_queries = await expand_queries(
+                        [
+                            {
+                                "query_id": int(monitor["id"]),
+                                "query": str(monitor["query"]),
+                            }
+                            for monitor in monitors
+                        ]
+                    )
+                except SiliconFlowError as exc:
+                    error = f"AI query expansion failed: {exc}"
+                    errors.append(error)
+                    logger.warning("%s", error)
+                    expanded_queries = {}
+
                 for monitor in monitors:
                     monitor_id = int(monitor["id"])
                     query = str(monitor["query"])
+                    query_expansions = expanded_queries.get(monitor_id, [])
                     candidate_groups = self._candidate_groups(
                         monitor_id,
                         query,
                         source_results,
+                        expanded_queries=query_expansions,
                     )
                     if not candidate_groups:
                         continue
 
                     candidates = [
-                        self._candidate_payload(index, query, items)
+                        self._candidate_payload(
+                            index,
+                            query,
+                            items,
+                            expanded_queries=query_expansions,
+                        )
                         for index, items in enumerate(
                             candidate_groups[:MAX_CANDIDATES_PER_MONITOR],
                             start=1,
@@ -306,8 +329,11 @@ class HotspotScanner:
         monitor_id: int,
         query: str,
         results: list[SourceResult],
+        *,
+        expanded_queries: list[str] | None = None,
     ) -> list[list[SourceItem]]:
         groups: dict[str, list[SourceItem]] = defaultdict(list)
+        query_variants = [query, *(expanded_queries or [])]
         for result in results:
             if result.error:
                 continue
@@ -318,8 +344,9 @@ class HotspotScanner:
             for item in result.items:
                 if item.published_at and not is_fresh(item.published_at):
                     continue
-                if is_static and not matches_query(
-                    query, f"{item.title} {item.summary}"
+                if is_static and not any(
+                    matches_query(query_variant, f"{item.title} {item.summary}")
+                    for query_variant in query_variants
                 ):
                     continue
                 title_key = normalized_title(item.title)
@@ -339,6 +366,8 @@ class HotspotScanner:
         candidate_id: int,
         query: str,
         items: list[SourceItem],
+        *,
+        expanded_queries: list[str] | None = None,
     ) -> dict[str, Any]:
         evidence = [
             {
@@ -365,6 +394,7 @@ class HotspotScanner:
         return {
             "candidate_id": candidate_id,
             "query": query,
+            "expanded_queries": expanded_queries or [],
             "title": items[0].title,
             "published_at": min(published_dates) if published_dates else None,
             "sources": evidence,

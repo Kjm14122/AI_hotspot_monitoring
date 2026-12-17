@@ -28,6 +28,8 @@ Stories are automatically removed when they were first discovered more than seve
 
 Source endpoints, enable flags, optional source-specific proxies, timeouts, failure thresholds, cooldowns, and GitHub repositories are configured in `sources.yaml`. Proxy environment overrides use `SOURCE_<SOURCE_KEY>_PROXY`; keep proxy credentials out of committed files and logs. A source is skipped after three consecutive failures for its configured cooldown, then probed again. The standalone connectivity/parse probe is `python tests/test_cn_sources.py`. Collection never bypasses login, robots, rate limits, or TLS verification.
 
+Monitor queries are expanded by the configured AI provider before source-item matching; the original query remains included, and the AI relevance assessment still judges the original intent rather than treating an expanded phrase as proof. To evaluate relevance behavior against the predefined positive/negative cases in `tests/relevance_cases.json`, configure SiliconFlow and run `python tests/evaluate_relevance.py`. The regular pytest suite uses deterministic mock responses and does not make live model calls.
+
 ## Configure email
 
 Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, and `SMTP_STARTTLS` in `.env`. The recipient is configured in the dashboard. For a local test, use a test SMTP service or the automated tests' mock transport; do not put real credentials in the repository.

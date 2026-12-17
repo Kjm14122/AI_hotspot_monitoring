@@ -1,0 +1,47 @@
+[
+  {
+    "case_id": "deepseek-version-alias",
+    "query": "DeepSeek V4",
+    "title": "DeepSeek releases its V4 reasoning model",
+    "excerpt": "The new DeepSeek V4 model is now available.",
+    "expected_relevant": true,
+    "min_relevance_score": 0.7,
+    "max_relevance_score": 1.0
+  },
+  {
+    "case_id": "codex-version-paraphrase",
+    "query": "Codex 5.3",
+    "title": "OpenAI introduces GPT-5.3-Codex for software engineering",
+    "excerpt": "The coding model is designed for agentic software development.",
+    "expected_relevant": true,
+    "min_relevance_score": 0.7,
+    "max_relevance_score": 1.0
+  },
+  {
+    "case_id": "chinese-semantic-paraphrase",
+    "query": "大模型推理优化",
+    "title": "新一代 AI 推理加速引擎发布，降低大模型部署成本",
+    "excerpt": "该引擎通过优化推理吞吐和显存占用，服务大语言模型。",
+    "expected_relevant": true,
+    "min_relevance_score": 0.65,
+    "max_relevance_score": 1.0
+  },
+  {
+    "case_id": "same-company-unrelated-product",
+    "query": "OpenAI API",
+    "title": "OpenAI announces a consumer hardware device",
+    "excerpt": "The company is exploring a new category of personal devices.",
+    "expected_relevant": false,
+    "min_relevance_score": 0.0,
+    "max_relevance_score": 0.35
+  },
+  {
+    "case_id": "same-brand-unrelated-feature",
+    "query": "Apple Intelligence",
+    "title": "Apple unveils the latest iPhone model",
+    "excerpt": "The phone adds a camera sensor and a new display.",
+    "expected_relevant": false,
+    "min_relevance_score": 0.0,
+    "max_relevance_score": 0.35
+  }
+]
