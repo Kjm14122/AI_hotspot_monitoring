@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -13,10 +14,10 @@ from urllib.robotparser import RobotFileParser
 
 import feedparser
 import httpx
+import yaml
 from bs4 import BeautifulSoup
 
 from app import database
-from app.database import matches_query
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,95 @@ class SourceError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+class RobotsPolicy:
+    def __init__(self, lines: list[str]) -> None:
+        self._groups: list[tuple[list[str], list[tuple[str, str]]]] = []
+        agents: list[str] = []
+        rules: list[tuple[str, str]] = []
+        for raw_line in lines:
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or ":" not in line:
+                continue
+            field, value = (part.strip() for part in line.split(":", 1))
+            field = field.lower()
+            if field == "user-agent":
+                if rules:
+                    self._groups.append((agents, rules))
+                    agents, rules = [], []
+                agents.append(value.lower())
+            elif field in {"allow", "disallow"} and agents and value:
+                rules.append((field, value))
+            elif field == "crawl-delay" and agents and value:
+                try:
+                    rules.append(("crawl-delay", str(float(value))))
+                except ValueError:
+                    logger.warning("Ignoring invalid robots.txt crawl-delay.")
+        if agents:
+            self._groups.append((agents, rules))
+
+    def _matching_groups(
+        self,
+        user_agent: str,
+    ) -> list[tuple[list[str], list[tuple[str, str]]]]:
+        product = user_agent.lower().split("/", 1)[0]
+        matched_agents = [
+            agent
+            for agents, _ in self._groups
+            for agent in agents
+            if agent != "*" and agent in product
+        ]
+        if matched_agents:
+            specificity = max(map(len, matched_agents))
+            selected = {
+                agent for agent in matched_agents if len(agent) == specificity
+            }
+            return [
+                group
+                for group in self._groups
+                if any(agent in selected for agent in group[0])
+            ]
+        return [group for group in self._groups if "*" in group[0]]
+
+    def crawl_delay(self, user_agent: str) -> float | None:
+        for _, rules in self._matching_groups(user_agent):
+            for directive, value in rules:
+                if directive == "crawl-delay":
+                    try:
+                        return float(value)
+                    except ValueError:
+                        return None
+        return None
+
+    def can_fetch(self, user_agent: str, url: str) -> bool:
+        groups = self._matching_groups(user_agent)
+        if not groups:
+            return True
+
+        parsed_url = urlsplit(url)
+        path = parsed_url.path or "/"
+        if parsed_url.query:
+            path += f"?{parsed_url.query}"
+        matches: list[tuple[int, bool]] = []
+        for _, rules in groups:
+            for directive, pattern in rules:
+                if directive not in {"allow", "disallow"}:
+                    continue
+                expression = re.escape(pattern).replace(r"\*", ".*")
+                if expression.endswith(r"\$"):
+                    expression = f"^{expression[:-2]}$"
+                else:
+                    expression = f"^{expression}"
+                if re.search(expression, path):
+                    specificity = len(pattern.replace("*", "").replace("$", ""))
+                    matches.append((specificity, directive == "allow"))
+        if not matches:
+            return True
+        longest_match = max(length for length, _ in matches)
+        return any(
+            allowed for length, allowed in matches if length == longest_match
+        )
 
 
 @dataclass(frozen=True)
@@ -73,6 +163,15 @@ class SourceDefinition:
     max_attempts: int = 2
     retry_base_seconds: float = 1.0
     max_backoff_minutes: int = 360
+    enabled: bool = True
+    proxy: str | None = None
+    failure_threshold: int = 3
+    cooldown_seconds: int = 3600
+    timeout_seconds: float = 15.0
+    minimum_host_delay_seconds: float = MIN_HOST_DELAY_SECONDS
+    repositories: tuple[str, ...] = ()
+    item_limit: int = 10
+    config_key: str = ""
 
 
 STATIC_SOURCES = (
@@ -92,22 +191,9 @@ STATIC_SOURCES = (
         poll_interval_minutes=15,
     ),
     SourceDefinition(
-        "toutiao-hot",
-        "今日头条热榜",
-        "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
-        "toutiao_json",
-        poll_interval_minutes=15,
-    ),
-    SourceDefinition(
         "ithome",
         "IT之家",
         "https://www.ithome.com/rss/",
-        "feed",
-    ),
-    SourceDefinition(
-        "sspai",
-        "少数派",
-        "https://sspai.com/feed",
         "feed",
     ),
     SourceDefinition(
@@ -123,30 +209,86 @@ STATIC_SOURCES = (
         "feed",
     ),
     SourceDefinition(
-        "ruanyifeng",
-        "阮一峰的网络日志",
-        "https://www.ruanyifeng.com/blog/atom.xml",
+        "github_releases",
+        "GitHub Releases",
+        "https://api.github.com",
+        "github_releases",
+        poll_interval_minutes=30,
+        max_attempts=1,
+        minimum_host_delay_seconds=1,
+    ),
+    SourceDefinition(
+        "hacker_news",
+        "Hacker News",
+        "https://hacker-news.firebaseio.com/v0",
+        "hacker_news",
+        poll_interval_minutes=15,
+        max_attempts=1,
+        minimum_host_delay_seconds=1,
+    ),
+    SourceDefinition(
+        "qbitai",
+        "QbitAI（量子位）",
+        "https://www.qbitai.com/feed",
         "feed",
+        poll_interval_minutes=30,
+        max_attempts=1,
+    ),
+    SourceDefinition(
+        "ai_hot",
+        "AI HOT",
+        "https://aihot.news/api/v1/items",
+        "ai_hot",
+        poll_interval_minutes=30,
+        max_attempts=1,
+    ),
+    SourceDefinition(
+        "zhihu_hot",
+        "知乎热榜",
+        "https://rsshub.app/zhihu/hot",
+        "feed",
+        poll_interval_minutes=30,
+        max_attempts=1,
+    ),
+    SourceDefinition(
+        "weibo_hot",
+        "微博热搜",
+        "https://v2.xxapi.cn/api/weibohot",
+        "weibo_hot",
+        poll_interval_minutes=15,
+        max_attempts=1,
     ),
 )
 RETIRED_SOURCE_KEYS = frozenset(
-    {"deepmind-blog", "nvidia-cn-news", "jiqizhixin", "github-trending"}
+    {
+        "deepmind-blog",
+        "nvidia-cn-news",
+        "jiqizhixin",
+        "github-trending",
+        "toutiao-hot",
+        "sspai",
+        "ruanyifeng",
+    }
 )
 STATIC_SOURCE_KEYS = frozenset(source.key for source in STATIC_SOURCES)
 DOMESTIC_SOURCE_KEYS = frozenset(
-    source.key for source in STATIC_SOURCES if source.key != "openai-news"
+    source.key
+    for source in STATIC_SOURCES
+    if source.key not in {"openai-news", "github_releases", "hacker_news"}
 )
 
 
 class SourceCollector:
     def __init__(self) -> None:
-        self._robots: dict[str, RobotFileParser] = {}
+        self._robots: dict[str, RobotsPolicy | RobotFileParser] = {}
         self._last_request_at: dict[str, float] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._oschina_metrics: dict[str, dict[str, int]] = {}
+        self._proxy_clients: dict[str, httpx.AsyncClient] = {}
         self._client = httpx.AsyncClient(
             timeout=settings.fetch_timeout_seconds,
             follow_redirects=False,
+            trust_env=False,
             headers={
                 "User-Agent": self._user_agent(),
                 "Accept": "application/json, application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
@@ -155,6 +297,9 @@ class SourceCollector:
 
     async def close(self) -> None:
         await self._client.aclose()
+        await asyncio.gather(
+            *(client.aclose() for client in self._proxy_clients.values())
+        )
 
     async def fetch_oschina_metrics(self, article_url: str) -> dict[str, int]:
         parsed_url = urlsplit(article_url)
@@ -175,8 +320,15 @@ class SourceCollector:
             "https://apiv1.oschina.net/oschinapi/new/detail?"
             f"{urlencode({'id': article_id})}"
         )
+        definition = next(
+            source
+            for source in self.definitions_for([])
+            if source.key == "oschina-news"
+        )
+        if not definition.enabled:
+            raise SourceError("OSChina metrics source is disabled by configuration")
         try:
-            response = await self._get_public_url(metrics_url)
+            response = await self._get_public_url(metrics_url, definition=definition)
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
             raise SourceError(f"OSChina metrics request failed: {exc}") from exc
@@ -215,41 +367,111 @@ class SourceCollector:
     def definitions_for(
         monitors: list[dict[str, object]],
     ) -> list[SourceDefinition]:
-        definitions = list(STATIC_SOURCES)
-        for monitor in monitors[:8]:
-            monitor_id = int(monitor["id"])
-            query = str(monitor["query"])
-            for name, base_url, params in (
-                (
-                    "Google News RSS",
-                    "https://news.google.com/rss/search",
-                    {
-                        "q": f"{query} when:1d",
-                        "hl": "zh-CN",
-                        "gl": "CN",
-                        "ceid": "CN:zh-Hans",
-                    },
-                ),
-                (
-                    "Bing News RSS",
-                    "https://www.bing.com/news/search",
-                    {
-                        "q": f"{query} when:1d",
-                        "qft": "+filterui:age-lt1440",
-                        "format": "RSS",
-                    },
-                ),
-            ):
-                key = f"{name.lower().replace(' ', '-')}-{monitor_id}"
-                definition = SourceDefinition(
-                    key=key,
-                    name=f"{name} · {query}",
-                    url=f"{base_url}?{urlencode(params)}",
-                    kind="feed",
-                    poll_interval_minutes=30,
-                )
-                definitions.append(definition)
-        return definitions
+        del monitors
+        source_configs = SourceCollector._load_source_configs()
+        return [
+            SourceCollector._apply_source_config(
+                definition,
+                source_configs.get(definition.config_key or definition.key, {}),
+            )
+            for definition in STATIC_SOURCES
+        ]
+
+    @staticmethod
+    def _load_source_configs() -> dict[str, dict[str, object]]:
+        try:
+            with settings.source_config_path.open("r", encoding="utf-8") as file:
+                payload = yaml.safe_load(file)
+        except (OSError, yaml.YAMLError) as exc:
+            raise RuntimeError(
+                f"Unable to load source configuration: {type(exc).__name__}"
+            ) from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("sources"), dict):
+            raise RuntimeError("Source configuration must contain a sources mapping.")
+        configs: dict[str, dict[str, object]] = {}
+        for key, value in payload["sources"].items():
+            if not isinstance(key, str) or not isinstance(value, dict):
+                raise RuntimeError("Source configuration entries must be mappings.")
+            configs[key] = value
+        return configs
+
+    @staticmethod
+    def _apply_source_config(
+        definition: SourceDefinition,
+        config: dict[str, object],
+    ) -> SourceDefinition:
+        config_key = definition.config_key or definition.key
+
+        def integer(name: str, default: int, minimum: int) -> int:
+            value = config.get(name, default)
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise RuntimeError(f"Invalid {name} for source {config_key}.")
+            return value
+
+        def number(name: str, default: float, minimum: float) -> float:
+            value = config.get(name, default)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise RuntimeError(f"Invalid {name} for source {config_key}.")
+            converted = float(value)
+            if not math.isfinite(converted) or converted < minimum:
+                raise RuntimeError(f"Invalid {name} for source {config_key}.")
+            return converted
+
+        enabled = config.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise RuntimeError(f"Invalid enabled setting for source {config_key}.")
+        proxy_env = f"SOURCE_{config_key.upper().replace('-', '_')}_PROXY"
+        proxy_value = os.getenv(proxy_env) or config.get("proxy")
+        if proxy_value is not None and not isinstance(proxy_value, str):
+            raise RuntimeError(f"Invalid proxy setting for source {config_key}.")
+        proxy = proxy_value.strip() if isinstance(proxy_value, str) else None
+        if proxy:
+            proxy_url = urlsplit(proxy)
+            if proxy_url.scheme not in {"http", "https"} or not proxy_url.netloc:
+                raise RuntimeError(f"Invalid proxy URL for source {config_key}.")
+
+        endpoint = config.get("endpoint", definition.url)
+        endpoint_url = urlsplit(endpoint) if isinstance(endpoint, str) else None
+        if (
+            endpoint_url is None
+            or endpoint_url.scheme != "https"
+            or not endpoint_url.hostname
+            or endpoint_url.username is not None
+            or endpoint_url.password is not None
+        ):
+            raise RuntimeError(f"Invalid HTTPS endpoint for source {config_key}.")
+
+        repositories_value = config.get("repositories", [])
+        if not isinstance(repositories_value, list) or not all(
+            isinstance(repository, str)
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            for repository in repositories_value
+        ):
+            raise RuntimeError(f"Invalid repositories for source {config_key}.")
+
+        return replace(
+            definition,
+            url=endpoint,
+            enabled=enabled,
+            proxy=proxy or None,
+            failure_threshold=integer(
+                "failure_threshold", definition.failure_threshold, 1
+            ),
+            cooldown_seconds=integer(
+                "cooldown_seconds", definition.cooldown_seconds, 0
+            ),
+            timeout_seconds=number(
+                "timeout_seconds", settings.fetch_timeout_seconds, 0.1
+            ),
+            minimum_host_delay_seconds=number(
+                "min_request_interval_seconds",
+                definition.minimum_host_delay_seconds,
+                0,
+            ),
+            repositories=tuple(repositories_value),
+            item_limit=integer("item_limit", definition.item_limit, 1),
+            config_key=config_key,
+        )
 
     @staticmethod
     def _is_due(
@@ -285,11 +507,45 @@ class SourceCollector:
             str(item["source_key"]): item for item in database.list_source_health()
         }
         now = datetime.now(timezone.utc)
-        definitions = [
-            definition
-            for definition in self.definitions_for(monitors)
-            if force or self._is_due(definition, health_by_key.get(definition.key), now)
-        ]
+        definitions: list[SourceDefinition] = []
+        for definition in self.definitions_for(monitors):
+            health = health_by_key.get(definition.key)
+            if not definition.enabled:
+                logger.warning(
+                    "Source %s status=disabled reason=configuration.",
+                    definition.name,
+                )
+                continue
+            if health and health.get("status") in {"disabled", "error"}:
+                last_attempt_value = health.get("last_attempt_at")
+                try:
+                    last_attempt = datetime.fromisoformat(str(last_attempt_value))
+                except (TypeError, ValueError):
+                    last_attempt = now - timedelta(seconds=definition.cooldown_seconds)
+                if last_attempt.tzinfo is None:
+                    last_attempt = last_attempt.replace(tzinfo=timezone.utc)
+                retry_at = last_attempt.astimezone(timezone.utc) + timedelta(
+                    seconds=definition.cooldown_seconds
+                )
+                if now < retry_at:
+                    remaining = math.ceil((retry_at - now).total_seconds())
+                    logger.warning(
+                        "Source %s status=disabled reason=%s cooldown_remaining_seconds=%d.",
+                        definition.name,
+                        self._safe_error_text(
+                            str(health.get("error") or "failure threshold reached")
+                        ),
+                        remaining,
+                    )
+                    continue
+                logger.warning(
+                    "Source %s status=probing reason=cooldown expired; retrying.",
+                    definition.name,
+                )
+                definitions.append(definition)
+                continue
+            if force or self._is_due(definition, health, now):
+                definitions.append(definition)
         return list(
             await asyncio.gather(
                 *(self._collect_definition(definition) for definition in definitions)
@@ -299,15 +555,26 @@ class SourceCollector:
     async def _collect_definition(self, definition: SourceDefinition) -> SourceResult:
         for attempt in range(definition.max_attempts):
             try:
-                response = await self._get_public_url(definition.url)
-                if definition.kind == "feed":
-                    items = self._parse_feed(response.text, definition)
-                elif definition.kind == "baidu_json":
-                    items = self._parse_baidu_hotlist(response.json(), definition)
-                elif definition.kind == "toutiao_json":
-                    items = self._parse_toutiao_hotlist(response.json(), definition)
+                if definition.kind == "github_releases":
+                    items = await self._fetch_github_releases(definition)
+                elif definition.kind == "hacker_news":
+                    items = await self._fetch_hacker_news(definition)
                 else:
-                    items = self._parse_html(response.text, definition)
+                    response = await self._get_public_url(
+                        definition.url, definition=definition
+                    )
+                    if definition.kind == "feed":
+                        items = self._parse_feed(response.text, definition)
+                    elif definition.kind == "baidu_json":
+                        items = self._parse_baidu_hotlist(response.json(), definition)
+                    elif definition.kind == "ai_hot":
+                        items = self._parse_ai_hot(response.json(), definition)
+                    elif definition.kind == "weibo_hot":
+                        items = self._parse_weibo_hot(response.json(), definition)
+                    else:
+                        items = self._parse_html(response.text, definition)
+                if not items:
+                    raise SourceError("source response contained no valid items")
                 return SourceResult(definition.key, definition.name, items)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 if attempt + 1 < definition.max_attempts:
@@ -319,7 +586,7 @@ class SourceCollector:
                     await asyncio.sleep(definition.retry_base_seconds * 2**attempt)
                     continue
                 return self._failed_result(definition, exc)
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
                 return self._failed_result(definition, exc)
         raise RuntimeError("Source collection ended without a result.")
 
@@ -328,8 +595,8 @@ class SourceCollector:
         definition: SourceDefinition,
         exc: Exception,
     ) -> SourceResult:
-        logger.warning("Source %s failed: %s", definition.name, exc)
-        detail = str(exc) or type(exc).__name__
+        detail = SourceCollector._safe_error_text(exc)
+        logger.warning("Source %s status=failed reason=%s", definition.name, detail)
         return SourceResult(
             definition.key,
             definition.name,
@@ -337,7 +604,291 @@ class SourceCollector:
             error=f"{definition.name}: {detail}",
         )
 
-    async def _get_public_url(self, url: str) -> httpx.Response:
+    @staticmethod
+    def _safe_error_text(exc: Exception | str) -> str:
+        detail = (
+            str(exc) or type(exc).__name__ if isinstance(exc, Exception) else exc
+        )
+        detail = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[redacted]@", detail)
+        detail = re.sub(
+            r"(?i)(https?://)[^/\s@]+@",
+            r"\1[redacted]@",
+            detail,
+        )
+        detail = re.sub(
+            r"(?i)(proxy-authorization|authorization):\s*\S+",
+            r"\1: [redacted]",
+            detail,
+        )
+        return detail
+
+    async def _fetch_github_releases(
+        self,
+        definition: SourceDefinition,
+    ) -> list[SourceItem]:
+        if not definition.repositories:
+            raise SourceError("No GitHub repositories are configured")
+        items: list[SourceItem] = []
+        failed_repositories = 0
+        for repository in definition.repositories:
+            url = f"{definition.url.rstrip('/')}/repos/{repository}/releases?per_page=5"
+            try:
+                response = await self._get_public_url(url, definition=definition)
+                payload = response.json()
+                if not isinstance(payload, list):
+                    raise SourceError("GitHub releases response was not a list")
+                items.extend(self._parse_github_releases(payload, definition, repository))
+            except (httpx.HTTPError, SourceError, ValueError) as exc:
+                failed_repositories += 1
+                logger.warning(
+                    "Source %s repository %s failed: %s",
+                    definition.name,
+                    repository,
+                    self._safe_error_text(exc),
+                )
+        if failed_repositories == len(definition.repositories):
+            raise SourceError("All configured GitHub release repositories failed")
+        return items
+
+    async def _fetch_hacker_news(
+        self,
+        definition: SourceDefinition,
+    ) -> list[SourceItem]:
+        response = await self._get_public_url(
+            f"{definition.url.rstrip('/')}/topstories.json",
+            definition=definition,
+        )
+        story_ids = response.json()
+        if not isinstance(story_ids, list) or not story_ids:
+            raise SourceError("Hacker News returned no top-story IDs")
+
+        async def fetch_story(story_id: object) -> dict[str, object] | None:
+            if isinstance(story_id, bool) or not isinstance(story_id, int):
+                return None
+            try:
+                item_response = await self._get_public_url(
+                    f"{definition.url.rstrip('/')}/item/{story_id}.json",
+                    definition=definition,
+                )
+                item = item_response.json()
+                return item if isinstance(item, dict) else None
+            except (httpx.HTTPError, SourceError, ValueError) as exc:
+                logger.warning(
+                    "Source %s story request failed: %s",
+                    definition.name,
+                    self._safe_error_text(exc),
+                )
+                return None
+
+        stories = await asyncio.gather(
+            *(fetch_story(story_id) for story_id in story_ids[: definition.item_limit])
+        )
+        return self._parse_hacker_news(stories, definition)
+
+    @staticmethod
+    def _parse_github_releases(
+        payload: list[object],
+        definition: SourceDefinition,
+        repository: str,
+    ) -> list[SourceItem]:
+        items: list[SourceItem] = []
+        for release in payload:
+            if not isinstance(release, dict):
+                continue
+            title = str(release.get("name") or release.get("tag_name") or "").strip()
+            url = str(release.get("html_url") or "").strip()
+            if not title or urlsplit(url).scheme != "https":
+                continue
+            published = release.get("published_at")
+            published_at = (
+                SourceCollector._parse_date(str(published)) if published else None
+            )
+            if not published_at:
+                continue
+            items.append(
+                SourceItem(
+                    source_key=definition.key,
+                    source_name=definition.name,
+                    title=f"{repository}: {title}"[:400],
+                    url=SourceCollector._canonical_url(url),
+                    summary=str(release.get("body") or "")[:1800],
+                    published_at=published_at,
+                    publisher=repository,
+                    is_primary=False,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _parse_hacker_news(
+        stories: list[dict[str, object] | None],
+        definition: SourceDefinition,
+        *,
+        now: datetime | None = None,
+    ) -> list[SourceItem]:
+        items: list[SourceItem] = []
+        for story in stories:
+            if not isinstance(story, dict) or story.get("deleted") or story.get("dead"):
+                continue
+            title = str(story.get("title") or "").strip()
+            story_id = story.get("id")
+            if not title or isinstance(story_id, bool) or not isinstance(story_id, int):
+                continue
+            try:
+                published = datetime.fromtimestamp(
+                    float(story["time"]), tz=timezone.utc
+                ).isoformat()
+            except (KeyError, TypeError, ValueError, OSError):
+                continue
+            if not is_fresh(published, now=now):
+                continue
+            url = str(story.get("url") or f"https://news.ycombinator.com/item?id={story_id}")
+            if urlsplit(url).scheme != "https":
+                continue
+            score = story.get("score")
+            valid_score = (
+                score
+                if isinstance(score, int) and not isinstance(score, bool) and score >= 0
+                else None
+            )
+            items.append(
+                SourceItem(
+                    source_key=definition.key,
+                    source_name=definition.name,
+                    title=title[:400],
+                    url=SourceCollector._canonical_url(url),
+                    summary="",
+                    published_at=published,
+                    publisher="Hacker News",
+                    is_primary=False,
+                    hot_value=float(valid_score) if valid_score is not None else None,
+                    likes=valid_score,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _parse_ai_hot(
+        payload: object,
+        definition: SourceDefinition,
+    ) -> list[SourceItem]:
+        if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
+            raise SourceError("AI HOT response schema was invalid")
+        entries = payload.get("items")
+        if not isinstance(entries, list):
+            raise SourceError("AI HOT response had no items list")
+        items: list[SourceItem] = []
+        for entry in entries[:MAX_FEED_ENTRIES]:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            links = entry.get("links")
+            link = (
+                str(links.get("original") or "")
+                if isinstance(links, dict)
+                else ""
+            )
+            if not title or urlsplit(link).scheme != "https":
+                continue
+            published = entry.get("publishedAt")
+            published_at = (
+                SourceCollector._parse_date(str(published)) if published else None
+            )
+            if not published_at:
+                continue
+            source_meta = entry.get("source")
+            publisher = (
+                str(source_meta.get("name") or "")
+                if isinstance(source_meta, dict)
+                else ""
+            )
+            items.append(
+                SourceItem(
+                    source_key=definition.key,
+                    source_name=definition.name,
+                    title=title[:400],
+                    url=SourceCollector._canonical_url(link),
+                    summary=str(entry.get("summary") or "")[:1800],
+                    published_at=published_at,
+                    publisher=publisher[:200] or definition.name,
+                    is_primary=False,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _parse_weibo_hot(
+        payload: object,
+        definition: SourceDefinition,
+    ) -> list[SourceItem]:
+        if not isinstance(payload, dict) or payload.get("code") != 200:
+            raise SourceError("Weibo hot-list API response was unsuccessful")
+        entries = payload.get("data")
+        if not isinstance(entries, list):
+            raise SourceError("Weibo hot-list API response had no data list")
+        items: list[SourceItem] = []
+        for rank, entry in enumerate(entries[:MAX_FEED_ENTRIES], 1):
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            url = str(entry.get("url") or "").strip()
+            if not title or urlsplit(url).scheme != "https":
+                continue
+            hot_value = SourceCollector._parse_count(entry.get("hot"))
+            items.append(
+                SourceItem(
+                    source_key=definition.key,
+                    source_name=definition.name,
+                    title=title[:400],
+                    url=SourceCollector._canonical_url(url),
+                    summary="",
+                    published_at=None,
+                    publisher=definition.name,
+                    is_primary=False,
+                    hotlist_rank=rank,
+                    hot_value=hot_value,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _parse_count(value: object) -> float | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value) if math.isfinite(value) and value >= 0 else None
+        if not isinstance(value, str):
+            return None
+        text = value.strip().replace(",", "")
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([万亿]?)", text)
+        if not match:
+            return None
+        number = float(match.group(1))
+        multiplier = {"": 1, "万": 10_000, "亿": 100_000_000}[match.group(2)]
+        return number * multiplier
+
+    def _client_for(self, definition: SourceDefinition | None) -> httpx.AsyncClient:
+        if definition is None or not definition.proxy:
+            return self._client
+        if definition.proxy not in self._proxy_clients:
+            self._proxy_clients[definition.proxy] = httpx.AsyncClient(
+                timeout=settings.fetch_timeout_seconds,
+                proxy=definition.proxy,
+                follow_redirects=False,
+                trust_env=False,
+                headers={
+                    "User-Agent": self._user_agent(),
+                    "Accept": "application/json, application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+                },
+            )
+        return self._proxy_clients[definition.proxy]
+
+    async def _get_public_url(
+        self,
+        url: str,
+        *,
+        definition: SourceDefinition | None = None,
+    ) -> httpx.Response:
         parsed = urlsplit(url)
         if parsed.scheme != "https" or not parsed.hostname:
             raise SourceError("Only absolute HTTPS source URLs are allowed")
@@ -347,28 +898,41 @@ class SourceCollector:
         async with lock:
             if host not in self._robots:
                 robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-                robots_response = await self._request_after_delay(host, robots_url)
-                parser = RobotFileParser()
+                robots_response = await self._request_after_delay(
+                    host,
+                    robots_url,
+                    definition=definition,
+                )
                 if robots_response.status_code == 404:
-                    parser.parse([])
+                    policy = RobotsPolicy([])
                 elif robots_response.is_success:
-                    parser.parse(robots_response.text.splitlines())
+                    policy = RobotsPolicy(robots_response.text.splitlines())
                 else:
                     raise SourceError(
                         f"robots.txt returned HTTP {robots_response.status_code}; skipping this host",
                         retryable=robots_response.status_code >= 500,
                     )
-                self._robots[host] = parser
+                self._robots[host] = policy
 
             robot = self._robots[host]
             if not robot.can_fetch(self._user_agent(), url):
                 raise SourceError("robots.txt disallows this URL")
 
+            minimum_delay = (
+                definition.minimum_host_delay_seconds
+                if definition is not None
+                else MIN_HOST_DELAY_SECONDS
+            )
             delay = max(
-                MIN_HOST_DELAY_SECONDS,
+                minimum_delay,
                 float(robot.crawl_delay(self._user_agent()) or 0),
             )
-            response = await self._request_after_delay(host, url, delay)
+            response = await self._request_after_delay(
+                host,
+                url,
+                delay,
+                definition=definition,
+            )
             if response.status_code == 429:
                 raise SourceError("source returned HTTP 429")
             if response.status_code >= 500:
@@ -388,6 +952,8 @@ class SourceCollector:
         host: str,
         url: str,
         delay: float = MIN_HOST_DELAY_SECONDS,
+        *,
+        definition: SourceDefinition | None = None,
     ) -> httpx.Response:
         last_request = self._last_request_at.get(host)
         if last_request is not None:
@@ -395,7 +961,12 @@ class SourceCollector:
             if wait_seconds > 0:
                 await asyncio.sleep(wait_seconds)
         self._last_request_at[host] = time.monotonic()
-        return await self._client.get(url)
+        timeout = (
+            definition.timeout_seconds
+            if definition is not None
+            else settings.fetch_timeout_seconds
+        )
+        return await self._client_for(definition).get(url, timeout=timeout)
 
     @staticmethod
     def _parse_feed(
@@ -487,49 +1058,6 @@ class SourceCollector:
         if not items:
             raise SourceError("Baidu hot-list contained no recognizable entries")
         return items[:MAX_FEED_ENTRIES]
-
-    @staticmethod
-    def _parse_toutiao_hotlist(
-        payload: dict[str, object],
-        definition: SourceDefinition,
-    ) -> list[SourceItem]:
-        if not isinstance(payload, dict) or payload.get("status") != "success":
-            raise SourceError("Toutiao hot-list response was not successful")
-        entries = payload.get("data")
-        if not isinstance(entries, list):
-            raise SourceError("Toutiao hot-list response had no entries")
-
-        items: list[SourceItem] = []
-        for entry in entries[:MAX_FEED_ENTRIES]:
-            if not isinstance(entry, dict):
-                continue
-            title = str(entry.get("Title", "")).strip()
-            url = str(entry.get("Url", "")).strip()
-            if not title or urlsplit(url).scheme != "https":
-                continue
-            raw_hot_value = str(entry.get("HotValue", "")).replace(",", "").strip()
-            try:
-                hot_value = float(raw_hot_value)
-            except ValueError:
-                hot_value = None
-            if hot_value is not None and not math.isfinite(hot_value):
-                hot_value = None
-            items.append(
-                SourceItem(
-                    source_key=definition.key,
-                    source_name=definition.name,
-                    title=title[:400],
-                    url=SourceCollector._canonical_url(url),
-                    summary=f"今日头条热榜热度值：{entry.get('HotValue', '未知')}。",
-                    published_at=None,
-                    publisher=definition.name,
-                    is_primary=False,
-                    hot_value=hot_value,
-                )
-            )
-        if not items:
-            raise SourceError("Toutiao hot-list contained no recognizable entries")
-        return items
 
     @staticmethod
     def _parse_html(html: str, definition: SourceDefinition) -> list[SourceItem]:

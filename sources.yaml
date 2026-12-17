@@ -1,0 +1,77 @@
+sources:
+  openai-news:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+  baidu-hot:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+  ithome:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+  infoq-cn:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+  oschina-news:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+  github_releases:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+    timeout_seconds: 10
+    min_request_interval_seconds: 1
+    endpoint: https://api.github.com
+    repositories:
+      - huggingface/transformers
+      - vllm-project/vllm
+      - ollama/ollama
+      - langchain-ai/langchain
+      - openai/openai-python
+  hacker_news:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+    timeout_seconds: 10
+    min_request_interval_seconds: 1
+    endpoint: https://hacker-news.firebaseio.com/v0
+    item_limit: 10
+  qbitai:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+    timeout_seconds: 10
+    endpoint: https://www.qbitai.com/feed
+  ai_hot:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+    timeout_seconds: 10
+    endpoint: https://aihot.news/api/v1/items
+  zhihu_hot:
+    enabled: false
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+    timeout_seconds: 10
+    endpoint: https://rsshub.app/zhihu/hot
+  weibo_hot:
+    enabled: true
+    proxy: null
+    failure_threshold: 3
+    cooldown_seconds: 3600
+    timeout_seconds: 10
+    endpoint: https://v2.xxapi.cn/api/weibohot

@@ -315,24 +315,25 @@ function renderSources(sources) {
   byId("metric-source-caption").textContent = sources.length ? `${okay} 个来源最近可用` : "等待首次扫描";
   byId("source-list").innerHTML = sources.length
     ? sources.map((source) => {
-      const tone = source.status === "ok"
-        ? "ok"
-        : source.status === "pending"
-          ? ""
-          : source.status === "retrying"
-            ? "retrying"
-            : "error";
-      const label = source.status === "ok"
-        ? `${source.item_count} 条`
-        : source.status === "pending"
-          ? "待扫描"
-          : source.status === "retrying"
-            ? `重试 ${source.consecutive_failures}/3`
-            : "异常";
+      const tone = {
+        ok: "ok",
+        pending: "",
+        retrying: "retrying",
+        disabled: "disabled",
+      }[source.status] || "error";
+      const labels = {
+        ok: `${source.item_count} 条`,
+        pending: "待扫描",
+        retrying: `重试 ${source.consecutive_failures}/${source.failure_threshold || 3}`,
+        disabled: source.enabled ? "冷却中" : "已停用",
+      };
+      const label = labels[source.status] || "异常";
       const lastSuccess = source.last_success_at
         ? `上次成功：${formatClock(source.last_success_at)}`
         : "尚无成功记录";
-      const policy = `每 ${source.poll_interval_minutes} 分钟检查，单轮最多尝试 ${source.max_attempts} 次`;
+      const threshold = source.failure_threshold || 3;
+      const cooldown = source.cooldown_seconds ?? 3600;
+      const policy = `每 ${source.poll_interval_minutes} 分钟检查，连续失败 ${threshold} 次后冷却 ${cooldown} 秒`;
       return `
         <div class="source-row" title="${escapeHtml([policy, lastSuccess, source.error].filter(Boolean).join(" · "))}">
           <span class="source-dot ${tone}" aria-hidden="true"></span>

@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from app import database, notifier, siliconflow, scanner as scanner_module
+from app import sources as sources_module
 from app.database import matches_query
 from app.main import app
 from app.scanner import HotspotScanner
@@ -23,6 +24,7 @@ from app.sources import (
     SourceError,
     SourceItem,
     SourceResult,
+    RobotsPolicy,
     is_fresh,
 )
 
@@ -51,6 +53,7 @@ def test_feed_parser_keeps_provenance_and_strips_markup():
     items = SourceCollector._parse_feed(
         xml,
         SourceDefinition("fixture", "Fixture feed", "https://example.com/feed", "feed"),
+        now=datetime(2026, 12, 14, 12, tzinfo=timezone.utc),
     )
 
     assert len(items) == 1
@@ -102,7 +105,7 @@ def test_query_matching_handles_reordered_model_name_and_version_tokens():
     assert not matches_query("codex 5.3", "Codex 5.2 release")
 
 
-def test_collector_uses_domestic_sources_and_two_keyword_searches(
+def test_collector_uses_configured_sources_and_skips_disabled_source(
     temporary_database,
 ):
     async def run_test():
@@ -122,40 +125,32 @@ def test_collector_uses_domestic_sources_and_two_keyword_searches(
         assert {source.key for source in STATIC_SOURCES} == {
             "openai-news",
             "baidu-hot",
-            "toutiao-hot",
             "ithome",
-            "sspai",
             "infoq-cn",
             "oschina-news",
-            "ruanyifeng",
+            "github_releases",
+            "hacker_news",
+            "qbitai",
+            "ai_hot",
+            "zhihu_hot",
+            "weibo_hot",
         }
         assert DOMESTIC_SOURCE_KEYS == {
-            source.key for source in STATIC_SOURCES if source.key != "openai-news"
+            source.key
+            for source in STATIC_SOURCES
+            if source.key not in {"openai-news", "github_releases", "hacker_news"}
         }
         assert len(definitions) == 10
-        keyword_sources = [source for source in definitions if source.key.endswith("-7")]
-        assert {source.name.split(" · ")[0] for source in keyword_sources} == {
-            "Google News RSS",
-            "Bing News RSS",
-        }
-        google_params = parse_qs(
-            urlsplit(next(s.url for s in keyword_sources if s.key.startswith("google-"))).query
-        )
-        bing_params = parse_qs(
-            urlsplit(next(s.url for s in keyword_sources if s.key.startswith("bing-"))).query
-        )
-        assert google_params["q"] == ["AI 编程 when:1d"]
-        assert bing_params["q"] == ["AI 编程 when:1d"]
-        assert bing_params["qft"] == ["+filterui:age-lt1440"]
+        assert "zhihu_hot" not in {source.key for source in definitions}
         assert {
             source.key: source.poll_interval_minutes
             for source in definitions
-            if source.key in {"openai-news", "baidu-hot", "ithome", "google-news-rss-7"}
+            if source.key in {"openai-news", "baidu-hot", "ithome", "hacker_news"}
         } == {
             "openai-news": 30,
             "baidu-hot": 15,
             "ithome": 60,
-            "google-news-rss-7": 30,
+            "hacker_news": 15,
         }
 
     asyncio.run(run_test())
@@ -200,43 +195,346 @@ def test_baidu_hotlist_parser_extracts_unique_ranked_entries():
     assert items[0].hotlist_rank == 1
 
 
-def test_toutiao_hotlist_parser_uses_public_result_url_and_hot_value():
-    definition = SourceDefinition(
-        "toutiao-hot",
-        "今日头条热榜",
-        "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
-        "toutiao_json",
+def test_six_added_source_parsers_extract_items_and_keep_unknown_weibo_time():
+    now = datetime.now(timezone.utc)
+    definitions = {
+        key: SourceDefinition(key, key, f"https://{key}.example/feed", kind)
+        for key, kind in (
+            ("github_releases", "github_releases"),
+            ("hacker_news", "hacker_news"),
+            ("qbitai", "feed"),
+            ("ai_hot", "ai_hot"),
+            ("zhihu_hot", "feed"),
+            ("weibo_hot", "weibo_hot"),
+        )
+    }
+    release = SourceCollector._parse_github_releases(
+        [
+            {
+                "name": "v1.2",
+                "html_url": "https://github.com/org/project/releases/tag/v1.2",
+                "published_at": now.isoformat(),
+            }
+        ],
+        definitions["github_releases"],
+        "org/project",
     )
-    items = SourceCollector._parse_toutiao_hotlist(
+    hn = SourceCollector._parse_hacker_news(
+        [
+            {
+                "id": 123,
+                "title": "New AI research",
+                "time": int(now.timestamp()),
+                "score": 42,
+            }
+        ],
+        definitions["hacker_news"],
+        now=now,
+    )
+    feed = f"""<rss version="2.0"><channel><item>
+      <title>New AI research</title>
+      <link>https://feed.example/story</link>
+      <pubDate>{now.strftime("%a, %d %b %Y %H:%M:%S GMT")}</pubDate>
+    </item></channel></rss>"""
+    qbitai = SourceCollector._parse_feed(feed, definitions["qbitai"], now=now)
+    zhihu = SourceCollector._parse_feed(feed, definitions["zhihu_hot"], now=now)
+    ai_hot = SourceCollector._parse_ai_hot(
         {
-            "status": "success",
-            "data": [
+            "schemaVersion": 1,
+            "items": [
                 {
-                    "Title": "国产模型发布新版本",
-                    "Url": "https://www.toutiao.com/trending/123/",
-                    "HotValue": "12345",
-                },
-                {"Title": "无链接条目", "Url": ""},
+                    "title": "New AI research",
+                    "links": {"original": "https://publisher.example/story"},
+                    "publishedAt": now.isoformat(),
+                    "source": {"name": "Publisher"},
+                }
             ],
         },
-        definition,
+        definitions["ai_hot"],
+    )
+    weibo = SourceCollector._parse_weibo_hot(
+        {
+            "code": 200,
+            "data": [
+                {
+                    "title": "AI 热搜",
+                    "url": "https://s.weibo.com/weibo?q=AI",
+                    "hot": "13.2万",
+                }
+            ],
+        },
+        definitions["weibo_hot"],
     )
 
-    assert len(items) == 1
-    assert items[0].title == "国产模型发布新版本"
-    assert items[0].url == "https://www.toutiao.com/trending/123"
-    assert "12345" in items[0].summary
-    assert items[0].hot_value == 12345
+    assert {
+        "github_releases": len(release),
+        "hacker_news": len(hn),
+        "qbitai": len(qbitai),
+        "ai_hot": len(ai_hot),
+        "zhihu_hot": len(zhihu),
+        "weibo_hot": len(weibo),
+    } == {
+        "github_releases": 1,
+        "hacker_news": 1,
+        "qbitai": 1,
+        "ai_hot": 1,
+        "zhihu_hot": 1,
+        "weibo_hot": 1,
+    }
+    assert weibo[0].hot_value == 132_000
+    assert weibo[0].published_at is None
 
 
-def test_candidate_groups_match_domestic_keywords_and_keep_search_results():
+def test_ai_hot_http_success_with_zero_items_is_reported_as_failure():
+    async def run_test():
+        collector = SourceCollector()
+        definition = SourceDefinition(
+            "ai_hot",
+            "AI HOT",
+            "https://aihot.example/api",
+            "ai_hot",
+            max_attempts=1,
+        )
+
+        async def get_public_url(_url: str, *, definition=None):
+            return httpx.Response(200, json={"schemaVersion": 1, "items": []})
+
+        collector._get_public_url = get_public_url
+        try:
+            result = await collector._collect_definition(definition)
+        finally:
+            await collector.close()
+
+        assert result.items == []
+        assert "no valid items" in result.error
+
+    asyncio.run(run_test())
+
+
+def test_new_source_configuration_uses_requested_defaults_and_zhihu_is_disabled():
+    definitions = {
+        item.key: item for item in SourceCollector.definitions_for([])
+    }
+    keys = {
+        "github_releases",
+        "hacker_news",
+        "qbitai",
+        "ai_hot",
+        "zhihu_hot",
+        "weibo_hot",
+    }
+
+    assert keys <= definitions.keys()
+    for key in keys:
+        assert definitions[key].enabled is (key != "zhihu_hot")
+        assert definitions[key].failure_threshold == 3
+        assert definitions[key].cooldown_seconds == 3600
+        assert definitions[key].proxy is None
+    assert definitions["zhihu_hot"].enabled is False
+    assert definitions["github_releases"].repositories == (
+        "huggingface/transformers",
+        "vllm-project/vllm",
+        "ollama/ollama",
+        "langchain-ai/langchain",
+        "openai/openai-python",
+    )
+    overridden = SourceCollector._apply_source_config(
+        definitions["qbitai"],
+        {
+            "enabled": False,
+            "failure_threshold": 2,
+            "cooldown_seconds": 30,
+            "timeout_seconds": 3,
+        },
+    )
+    assert not overridden.enabled
+    assert overridden.failure_threshold == 2
+    assert overridden.cooldown_seconds == 30
+    assert overridden.timeout_seconds == 3
+
+
+def test_source_proxy_config_is_used_for_robots_and_content_requests(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def run_test():
+        proxy = "http://proxy-user:proxy-secret@proxy.example:8080"
+        monkeypatch.setenv("SOURCE_WEIBO_HOT_PROXY", proxy)
+        requested: list[tuple[str, float]] = []
+        client_options: list[dict[str, object]] = []
+
+        class FakeClient:
+            async def get(self, url: str, *, timeout: float):
+                requested.append((url, timeout))
+                text = "User-agent: *\nAllow: /\n" if url.endswith("/robots.txt") else "ok"
+                return httpx.Response(
+                    200,
+                    text=text,
+                    request=httpx.Request("GET", url),
+                )
+
+            async def aclose(self):
+                return None
+
+        collector = SourceCollector()
+
+        def fake_client(**options):
+            client_options.append(options)
+            return FakeClient()
+
+        monkeypatch.setattr(sources_module.httpx, "AsyncClient", fake_client)
+        definition = next(
+            source
+            for source in SourceCollector.definitions_for([])
+            if source.key == "weibo_hot"
+        )
+        try:
+            response = await collector._get_public_url(
+                definition.url,
+                definition=definition,
+            )
+            assert response.text == "ok"
+        finally:
+            await collector.close()
+
+        assert client_options[0]["proxy"] == proxy
+        assert [url for url, _ in requested] == [
+            "https://v2.xxapi.cn/robots.txt",
+            definition.url,
+        ]
+        assert all(timeout == 10 for _, timeout in requested)
+
+    asyncio.run(run_test())
+
+
+def test_source_failure_is_isolated_and_proxy_credentials_are_redacted(
+    temporary_database,
+    caplog: pytest.LogCaptureFixture,
+):
+    async def run_test():
+        collector = SourceCollector()
+        failing = SourceDefinition(
+            "failing",
+            "Failing source",
+            "https://failing.example/feed",
+            "feed",
+            max_attempts=1,
+        )
+        working = SourceDefinition(
+            "working",
+            "Working source",
+            "https://working.example/feed",
+            "feed",
+            max_attempts=1,
+        )
+        collector.definitions_for = lambda _monitors: [failing, working]
+
+        async def get_public_url(url: str, *, definition=None):
+            if definition and definition.key == "failing":
+                raise httpx.ConnectError(
+                    "connection failed via https://proxy-user:proxy-secret@proxy.example"
+                )
+            return httpx.Response(
+                200,
+                text="""<rss version="2.0"><channel><item>
+                  <title>Working result</title>
+                  <link>https://working.example/story</link>
+                </item></channel></rss>""",
+            )
+
+        collector._get_public_url = get_public_url
+        try:
+            results = await collector.collect([], force=True)
+        finally:
+            await collector.close()
+
+        by_key = {result.source_key: result for result in results}
+        assert by_key["failing"].error
+        assert by_key["working"].items[0].title == "Working result"
+        assert "proxy-user:proxy-secret" not in by_key["failing"].error
+        assert "proxy-user:proxy-secret" not in caplog.text
+
+    asyncio.run(run_test())
+
+
+def test_disabled_source_cooldown_cannot_be_bypassed_by_force(
+    temporary_database,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level("INFO")
+
+    async def run_test():
+        collector = SourceCollector()
+        definition = SourceDefinition(
+            "cooldown-fixture",
+            "Cooldown fixture",
+            "https://cooldown.example/feed",
+            "feed",
+            cooldown_seconds=3600,
+        )
+        collector.definitions_for = lambda _monitors: [definition]
+        for _ in range(3):
+            database.record_source_health(
+                definition.key,
+                definition.name,
+                succeeded=False,
+                error="fixture unavailable",
+                failure_threshold=3,
+            )
+        with database.connection() as conn:
+            conn.execute(
+                "UPDATE source_health SET status = 'error' WHERE source_key = ?",
+                (definition.key,),
+            )
+        called = False
+
+        async def collect_definition(_definition):
+            nonlocal called
+            called = True
+            return SourceResult(definition.key, definition.name, [])
+
+        collector._collect_definition = collect_definition
+        try:
+            results = await collector.collect([], force=True)
+            assert results == []
+            assert called is False
+            assert "cooldown_remaining_seconds=" in caplog.text
+
+            with database.connection() as conn:
+                conn.execute(
+                    "UPDATE source_health SET last_attempt_at = ? WHERE source_key = ?",
+                    (
+                        (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+                        definition.key,
+                    ),
+                )
+            results = await collector.collect([])
+            assert len(results) == 1
+            assert called is True
+            database.record_source_health(
+                definition.key,
+                definition.name,
+                succeeded=True,
+                item_count=1,
+                failure_threshold=3,
+            )
+            health = database.list_source_health()[0]
+            assert health["status"] == "ok"
+            assert health["consecutive_failures"] == 0
+        finally:
+            await collector.close()
+
+    asyncio.run(run_test())
+
+
+def test_candidate_groups_match_domestic_keywords_and_monitor_specific_items():
+    recent = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     matching = SourceItem(
         "ithome",
         "IT之家",
         "AI 编程工具发布更新",
         "https://ithome.example/match",
         "开发者可用。",
-        "2026-12-13T10:00:00+00:00",
+        recent,
         "IT之家",
         False,
     )
@@ -246,17 +544,17 @@ def test_candidate_groups_match_domestic_keywords_and_keep_search_results():
         "手机新品发布",
         "https://ithome.example/unrelated",
         "与监控主题无关。",
-        "2026-12-13T11:00:00+00:00",
+        recent,
         "IT之家",
         False,
     )
     searched = SourceItem(
-        "google-news-rss-4",
-        "Google News RSS · AI 编程",
-        "AI coding release",
+        "monitor-search-4",
+        "Monitor search · AI 编程",
+        "AI 编程工具发布更新",
         "https://news.example/release",
         "English-language result.",
-        "2026-12-13T12:00:00+00:00",
+        recent,
         "Publisher",
         False,
     )
@@ -266,7 +564,7 @@ def test_candidate_groups_match_domestic_keywords_and_keep_search_results():
         "AI 编程",
         [
             SourceResult("ithome", "IT之家", [matching, unrelated]),
-            SourceResult("google-news-rss-4", "Google News RSS", [searched]),
+            SourceResult("monitor-search-4", "Monitor search", [searched]),
         ],
     )
 
@@ -316,6 +614,31 @@ def test_remove_source_states_clears_only_retired_sources(temporary_database):
     ]
 
 
+def test_removed_search_source_prefixes_are_cleared_from_health_and_state(
+    temporary_database,
+):
+    retired_keys = ("google-news-rss-4", "bing-news-rss-4")
+    for key in (*retired_keys, "current"):
+        database.record_source_state(key, key, "error", error="old state")
+        database.record_source_health(
+            key,
+            key,
+            succeeded=False,
+            error="old health",
+        )
+
+    prefixes = ("google-news-rss-", "bing-news-rss-")
+    database.remove_source_states_by_prefixes(prefixes)
+    database.remove_source_health_by_prefixes(prefixes)
+
+    assert [item["source_key"] for item in database.list_source_states()] == [
+        "current"
+    ]
+    assert [item["source_key"] for item in database.list_source_health()] == [
+        "current"
+    ]
+
+
 def test_robots_disallow_prevents_page_request():
     async def run_test():
         requests: list[str] = []
@@ -342,12 +665,35 @@ def test_robots_disallow_prevents_page_request():
     asyncio.run(run_test())
 
 
+def test_robots_allow_wildcard_json_path_overrides_general_disallow():
+    policy = RobotsPolicy(
+        [
+            "User-agent: *",
+            "Disallow: /",
+            "Allow: /*.json$",
+        ]
+    )
+
+    assert policy.can_fetch(
+        "SignalHarbor/0.1",
+        "https://hacker-news.firebaseio.com/v0/item/123.json",
+    )
+    assert not policy.can_fetch(
+        "SignalHarbor/0.1",
+        "https://hacker-news.firebaseio.com/v0/private",
+    )
+
+
 def test_oschina_metrics_are_mapped_and_cached():
     async def run_test():
         requests: list[str] = []
         collector = SourceCollector()
 
-        async def get_public_url(url: str) -> httpx.Response:
+        async def get_public_url(
+            url: str,
+            *,
+            definition: SourceDefinition | None = None,
+        ) -> httpx.Response:
             requests.append(url)
             return httpx.Response(
                 200,
@@ -561,7 +907,7 @@ def test_source_health_marks_failure_after_three_attempts_and_recovers(
         poll_interval_minutes=15,
     )
     health = database.list_source_health()[0]
-    assert health["status"] == "error"
+    assert health["status"] == "disabled"
     assert health["consecutive_failures"] == 3
 
     database.record_source_health(
@@ -609,7 +955,7 @@ def test_source_retries_transient_network_failure(monkeypatch: pytest.MonkeyPatc
         collector = SourceCollector()
         calls = 0
 
-        async def get_public_url(_url):
+        async def get_public_url(_url, *, definition=None):
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -934,14 +1280,14 @@ def test_story_popularity_is_merged_by_source_key(temporary_database):
         **story,
         source_popularity=[
             {"source_key": "baidu-hot", "source_name": "百度热搜", "rank": 2},
-            {"source_key": "toutiao-hot", "source_name": "今日头条热榜", "hot_value": 900},
+            {"source_key": "weibo_hot", "source_name": "微博热搜", "hot_value": 900},
         ],
     )
 
     stored = database.list_stories()[0]["source_popularity"]
     by_source = {item["source_key"]: item for item in stored}
     assert by_source["baidu-hot"]["rank"] == 2
-    assert by_source["toutiao-hot"]["hot_value"] == 900
+    assert by_source["weibo_hot"]["hot_value"] == 900
 
 
 def test_siliconflow_demotes_uncorroborated_model_claim(monkeypatch: pytest.MonkeyPatch):
@@ -1146,36 +1492,37 @@ def test_scan_sends_a_qualifying_email_only_once(
         database.add_monitor("AI 编程", "topic")
         database.set_email_recipient("reader@example.com")
         sent: list[tuple[str, dict[str, object]]] = []
+        published = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
 
         async def collect(_monitors, *, force=False):
             return [
                 SourceResult(
-                    "google-news-rss-1",
-                    "News one",
+                    "qbitai",
+                    "QbitAI（量子位）",
                     [
                         SourceItem(
-                            "google-news-rss-1",
-                            "News one",
-                            "AI coding release",
+                            "qbitai",
+                            "QbitAI（量子位）",
+                            "AI 编程工具发布更新",
                             "https://first.example/story",
                             "The release is now available.",
-                            "2026-12-13T10:00:00+00:00",
+                            published,
                             "First publisher",
                             False,
                         )
                     ],
                 ),
                 SourceResult(
-                    "bing-news-rss-1",
-                    "News two",
+                    "ai_hot",
+                    "AI HOT",
                     [
                         SourceItem(
-                            "bing-news-rss-1",
-                            "News two",
-                            "AI coding release",
+                            "ai_hot",
+                            "AI HOT",
+                            "AI 编程工具发布更新",
                             "https://second.example/story",
                             "Independent coverage confirms the release.",
-                            "2026-12-13T10:10:00+00:00",
+                            published,
                             "Second publisher",
                             False,
                         )
@@ -1278,14 +1625,20 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
                 source["source_key"] for source in sources
             } >= {
                 "baidu-hot",
-                "toutiao-hot",
                 "ithome",
-                "sspai",
                 "infoq-cn",
                 "oschina-news",
-                "ruanyifeng",
+                "github_releases",
+                "hacker_news",
+                "qbitai",
+                "ai_hot",
+                "zhihu_hot",
+                "weibo_hot",
             }
-            assert all(source["status"] == "pending" for source in sources)
+            assert all(
+                source["status"] == ("disabled" if source["source_key"] == "zhihu_hot" else "pending")
+                for source in sources
+            )
             assert "SILICONFLOW_API_KEY" in (await client.get("/static/app.js")).text
 
             story_id, _, _ = database.upsert_story(

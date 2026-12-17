@@ -54,6 +54,12 @@ async def lifespan(app: FastAPI):
     database.delete_stale_stories()
     database.remove_source_states(RETIRED_SOURCE_KEYS)
     database.remove_source_health(RETIRED_SOURCE_KEYS)
+    database.remove_source_states_by_prefixes(
+        ("google-news-rss-", "bing-news-rss-")
+    )
+    database.remove_source_health_by_prefixes(
+        ("google-news-rss-", "bing-news-rss-")
+    )
     scanner = HotspotScanner()
     app.state.scanner = scanner
     poll_task = asyncio.create_task(polling_loop(scanner), name="signal-harbor-polling")
@@ -133,11 +139,18 @@ async def overview(
     sources = []
     for definition in definitions:
         state = saved_sources.get(definition.key, {})
+        saved_status = state.get("status", "pending")
+        status = (
+            "disabled"
+            if not definition.enabled or saved_status == "error"
+            else saved_status
+        )
         sources.append(
             {
                 "source_key": definition.key,
                 "source_name": definition.name,
-                "status": state.get("status", "pending"),
+                "status": status,
+                "enabled": definition.enabled,
                 "item_count": state.get("item_count", 0),
                 "error": state.get("error", ""),
                 "last_attempt_at": state.get("last_attempt_at"),
@@ -146,6 +159,8 @@ async def overview(
                 "poll_interval_minutes": definition.poll_interval_minutes,
                 "max_attempts": definition.max_attempts,
                 "retry_base_seconds": definition.retry_base_seconds,
+                "failure_threshold": definition.failure_threshold,
+                "cooldown_seconds": definition.cooldown_seconds,
             }
         )
     return {

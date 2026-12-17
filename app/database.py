@@ -892,6 +892,22 @@ def remove_source_states(source_keys: set[str]) -> None:
         )
 
 
+def remove_source_states_by_prefixes(prefixes: tuple[str, ...]) -> None:
+    if not prefixes:
+        return
+    clauses = " OR ".join("substr(source_key, 1, ?) = ?" for _ in prefixes)
+    parameters = [
+        value
+        for prefix in prefixes
+        for value in (len(prefix), prefix)
+    ]
+    with connection() as conn:
+        conn.execute(
+            f"DELETE FROM source_states WHERE {clauses}",
+            parameters,
+        )
+
+
 def remove_source_health(source_keys: set[str]) -> None:
     if not source_keys:
         return
@@ -904,6 +920,22 @@ def remove_source_health(source_keys: set[str]) -> None:
         )
 
 
+def remove_source_health_by_prefixes(prefixes: tuple[str, ...]) -> None:
+    if not prefixes:
+        return
+    clauses = " OR ".join("substr(source_key, 1, ?) = ?" for _ in prefixes)
+    parameters = [
+        value
+        for prefix in prefixes
+        for value in (len(prefix), prefix)
+    ]
+    with connection() as conn:
+        conn.execute(
+            f"DELETE FROM source_health WHERE {clauses}",
+            parameters,
+        )
+
+
 def record_source_health(
     source_key: str,
     source_name: str,
@@ -912,9 +944,14 @@ def record_source_health(
     item_count: int = 0,
     error: str = "",
     poll_interval_minutes: int = 60,
+    failure_threshold: int = 3,
 ) -> None:
     attempted_at = utc_now()
-    status = "ok" if succeeded else "retrying"
+    status = (
+        "ok"
+        if succeeded
+        else "disabled" if failure_threshold <= 1 else "retrying"
+    )
     failures = 0 if succeeded else 1
     with connection() as conn:
         conn.execute(
@@ -938,7 +975,7 @@ def record_source_health(
                 END,
                 status = CASE
                     WHEN excluded.status = 'ok' THEN 'ok'
-                    WHEN source_health.consecutive_failures + 1 >= 3 THEN 'error'
+                    WHEN source_health.consecutive_failures + 1 >= ? THEN 'disabled'
                     ELSE 'retrying'
                 END,
                 item_count = CASE
@@ -958,6 +995,7 @@ def record_source_health(
                 item_count if succeeded else 0,
                 error,
                 poll_interval_minutes,
+                failure_threshold,
             ),
         )
 

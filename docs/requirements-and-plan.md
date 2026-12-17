@@ -78,13 +78,13 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 ### Current source mix
 
 - OpenAI News RSS is enabled as a first-party primary source.
-- Domestic public hot lists: 百度热搜 and 今日头条热榜. These are trend lists rather than arbitrary keyword-search APIs; each entry is locally matched against enabled monitor text.
-- Domestic free RSS/Atom feeds: IT之家, 少数派, InfoQ 中文, 开源中国, and 阮一峰的网络日志. 36氪 and 虎嗅 are not active until their candidate feed URLs return parseable feeds through the compliant collector.
-- The only international keyword-search sources are Google News RSS and Bing News RSS; query URLs request a 24-hour window. RSS entries with a parseable publication time older than 72 hours are discarded. Undated hot-list entries are retained because their endpoints do not publish item timestamps.
+- Other active sources are 百度热搜, IT之家, InfoQ 中文, 开源中国, GitHub Releases, Hacker News, QbitAI, AI HOT, and 微博热搜. User-selected GitHub repositories are configured in `sources.yaml`.
+- 阮一峰的网络日志, 少数派, 今日头条热榜, Google News RSS, and Bing News RSS have been removed. Keyword search endpoints are not generated per monitor.
+- 知乎热榜 uses the user-selected RSSHub route but remains disabled because the required robots.txt connectivity check timed out. Weibo's API did not provide publication timestamps; those entries must retain a null publication time.
+- RSS entries with a parseable publication time older than 72 hours are discarded. Undated hot-list entries are retained because their endpoints do not publish item timestamps.
 - Static feeds and hot-list entries are matched against normalized query terms in any order in the title and excerpt before AI assessment. This handles versioned names such as `codex 5.3` matching `GPT-5.3-Codex`. Similar titles from separate feeds are grouped, and persisted records merge normalized-title matches and source provenance.
-- Every source has independent polling/retry settings. Source health is persisted in SQLite with last attempt/success, consecutive failures and result count; three failures mark a source abnormal. Transient errors receive bounded exponential retries/backoff. A stable, descriptive User-Agent is used; robots restrictions, 429s and access controls are never bypassed.
-- The Baidu and Toutiao JSON routes returned public JSON and were permitted by their robots.txt at verification time. Endpoint contracts can change; health errors remain visible and other sources continue.
-- Weibo, Zhihu and Bilibili candidate JSON paths were disallowed by robots.txt in verification and are not crawled. Direct account following on those platforms is deferred until a public, permitted, no-login/no-key feed or endpoint can be verified. Account names are not silently mapped to ambiguous profiles.
+- Each source has independent enablement, proxy, timeout, failure threshold and cooldown settings in `sources.yaml`. Health is stored in SQLite; after three consecutive failures a source is skipped for its cooldown, then probed again. Success clears the failure count. A source failure must not stop other source adapters. Proxy credentials must never be logged; TLS verification and robots restrictions remain enabled.
+- The standalone `tests/test_cn_sources.py` probe checks response format, parseable title/link/time fields and item counts; a successful HTTP status alone is not considered a usable source.
 - Playwright is intentionally excluded from the initial implementation because its browser runtime requires a separate download beyond pip.
 
 ## UI direction
@@ -138,9 +138,8 @@ Create a distinctive “Signal Harbor” newsroom console rather than a generic 
 - FastAPI Jinja templates: <https://fastapi.tiangolo.com/advanced/templates/>
 - Feedparser RSS/Atom entry fields and date variants: <https://feedparser.readthedocs.io/en/latest/common-rss-elements.html>
 - Python `urllib.robotparser` for robots permissions and crawl-delay: <https://docs.python.org/3/library/urllib.robotparser.html>
-- Active first-party feed: OpenAI News <https://openai.com/news/rss.xml>. Active domestic hot-list endpoints: Baidu Hot Search and Toutiao hot board. Active domestic feeds: IT之家 <https://www.ithome.com/rss/>, 少数派 <https://sspai.com/feed>, InfoQ 中文 <https://www.infoq.cn/feed>, 开源中国 <https://www.oschina.net/news/rss>, and 阮一峰 <https://www.ruanyifeng.com/blog/atom.xml>.
-- The previous OpenAI, Google DeepMind, NVIDIA China, 机器之心, and GitHub Trending sources are no longer polled. Google News RSS and Bing News RSS remain the only international sources and receive monitor queries directly.
-- Search-result RSS candidates: Google News RSS search (`https://news.google.com/rss/search?q={query}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans`) and Bing News RSS (`https://www.bing.com/news/search?q={query}&format=RSS`). These are public web endpoints, not a guarantee of stable contracts; failures must be reported and other source adapters must continue. Local access, robots rules, and the providers' terms still apply.
+- Active feeds and APIs: OpenAI News <https://openai.com/news/rss.xml>, GitHub Releases <https://api.github.com>, Hacker News Firebase <https://hacker-news.firebaseio.com/v0>, QbitAI <https://www.qbitai.com/feed>, AI HOT <https://aihot.news/api/v1/items>, and the user-selected Weibo hot-list API <https://v2.xxapi.cn/api/weibohot>. The Zhihu RSSHub endpoint <https://rsshub.app/zhihu/hot> remains disabled until its robots.txt check succeeds.
+- Per-source options and the five GitHub repositories are in `sources.yaml`. For private proxy credentials, use `SOURCE_<SOURCE_KEY>_PROXY` environment variables rather than committing credentials.
 
 ## Operational configuration
 

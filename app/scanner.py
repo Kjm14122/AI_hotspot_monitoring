@@ -80,6 +80,7 @@ class HotspotScanner:
                         item_count=len(result.items),
                         error=result.error,
                         poll_interval_minutes=definition.poll_interval_minutes,
+                        failure_threshold=definition.failure_threshold,
                     )
                     if result.error:
                         errors.append(result.error)
@@ -233,6 +234,24 @@ class HotspotScanner:
     async def _refresh_stored_oschina_metrics(self) -> None:
         attempted_count = 0
         metric_names = ("views", "likes", "favorites", "shares", "comments")
+        oschina_definition = next(
+            definition
+            for definition in self.collector.definitions_for([])
+            if definition.key == "oschina-news"
+        )
+        if not oschina_definition.enabled:
+            return
+        oschina_health = next(
+            (
+                source
+                for source in database.list_source_health()
+                if source["source_key"] == oschina_definition.key
+            ),
+            {},
+        )
+        if oschina_health.get("status") in {"disabled", "error"}:
+            return
+
         for story in database.list_stories(limit=500):
             if attempted_count >= MAX_OSCHINA_BACKFILLS_PER_SCAN:
                 break

@@ -33,6 +33,9 @@ class Settings:
     app_base_url: str = os.getenv("APP_BASE_URL", "http://127.0.0.1:8000")
     poll_interval_minutes: int = max(15, int(os.getenv("POLL_INTERVAL_MINUTES", "15")))
     database_path: Path = _resolve_path(os.getenv("DATABASE_PATH", "data/hotspots.sqlite3"))
+    source_config_path: Path = _resolve_path(
+        os.getenv("SOURCE_CONFIG_PATH", "sources.yaml")
+    )
     fetch_timeout_seconds: float = float(os.getenv("FETCH_TIMEOUT_SECONDS", "15"))
     crawler_contact: str = os.getenv("CRAWLER_CONTACT", "")
 
