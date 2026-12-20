@@ -216,11 +216,12 @@ STATIC_SOURCES = (
         poll_interval_minutes=30,
         max_attempts=1,
         minimum_host_delay_seconds=1,
+        enabled=False,
     ),
     SourceDefinition(
         "hacker_news",
         "Hacker News",
-        "https://hacker-news.firebaseio.com/v0",
+        "https://hn.algolia.com/api/v1",
         "hacker_news",
         poll_interval_minutes=15,
         max_attempts=1,
@@ -654,36 +655,18 @@ class SourceCollector:
         self,
         definition: SourceDefinition,
     ) -> list[SourceItem]:
+        url = (
+            f"{definition.url.rstrip('/')}/search_by_date?"
+            f"{urlencode({'query': 'AI', 'tags': 'story', 'hitsPerPage': definition.item_limit})}"
+        )
         response = await self._get_public_url(
-            f"{definition.url.rstrip('/')}/topstories.json",
+            url,
             definition=definition,
         )
-        story_ids = response.json()
-        if not isinstance(story_ids, list) or not story_ids:
-            raise SourceError("Hacker News returned no top-story IDs")
-
-        async def fetch_story(story_id: object) -> dict[str, object] | None:
-            if isinstance(story_id, bool) or not isinstance(story_id, int):
-                return None
-            try:
-                item_response = await self._get_public_url(
-                    f"{definition.url.rstrip('/')}/item/{story_id}.json",
-                    definition=definition,
-                )
-                item = item_response.json()
-                return item if isinstance(item, dict) else None
-            except (httpx.HTTPError, SourceError, ValueError) as exc:
-                logger.warning(
-                    "Source %s story request failed: %s",
-                    definition.name,
-                    self._safe_error_text(exc),
-                )
-                return None
-
-        stories = await asyncio.gather(
-            *(fetch_story(story_id) for story_id in story_ids[: definition.item_limit])
-        )
-        return self._parse_hacker_news(stories, definition)
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("hits"), list):
+            raise SourceError("Hacker News Algolia response had no hits list")
+        return self._parse_hacker_news(payload["hits"], definition)
 
     @staticmethod
     def _parse_github_releases(
@@ -721,48 +704,49 @@ class SourceCollector:
 
     @staticmethod
     def _parse_hacker_news(
-        stories: list[dict[str, object] | None],
+        stories: list[object],
         definition: SourceDefinition,
         *,
         now: datetime | None = None,
     ) -> list[SourceItem]:
         items: list[SourceItem] = []
         for story in stories:
-            if not isinstance(story, dict) or story.get("deleted") or story.get("dead"):
+            if not isinstance(story, dict):
                 continue
             title = str(story.get("title") or "").strip()
-            story_id = story.get("id")
-            if not title or isinstance(story_id, bool) or not isinstance(story_id, int):
+            story_id = story.get("objectID")
+            if not title or not isinstance(story_id, (str, int)) or isinstance(story_id, bool):
                 continue
-            try:
-                published = datetime.fromtimestamp(
-                    float(story["time"]), tz=timezone.utc
-                ).isoformat()
-            except (KeyError, TypeError, ValueError, OSError):
+            published = story.get("created_at")
+            if not isinstance(published, str):
                 continue
-            if not is_fresh(published, now=now):
+            published_at = SourceCollector._parse_date(published)
+            if not published_at or not is_fresh(published_at, now=now):
                 continue
-            url = str(story.get("url") or f"https://news.ycombinator.com/item?id={story_id}")
-            if urlsplit(url).scheme != "https":
-                continue
-            score = story.get("score")
-            valid_score = (
-                score
-                if isinstance(score, int) and not isinstance(score, bool) and score >= 0
-                else None
+            points = story.get("points")
+            score = points if isinstance(points, int) and not isinstance(points, bool) and points >= 0 else None
+            comments = story.get("num_comments")
+            valid_comments = comments if isinstance(comments, int) and not isinstance(comments, bool) and comments >= 0 else None
+            original_url = str(story.get("url") or "").strip()
+            discussion_url = f"https://news.ycombinator.com/item?id={story_id}"
+            summary = (
+                f"原文：{original_url}"
+                if urlsplit(original_url).scheme == "https"
+                else ""
             )
             items.append(
                 SourceItem(
                     source_key=definition.key,
                     source_name=definition.name,
                     title=title[:400],
-                    url=SourceCollector._canonical_url(url),
-                    summary="",
-                    published_at=published,
+                    url=discussion_url,
+                    summary=summary[:1800],
+                    published_at=published_at,
                     publisher="Hacker News",
                     is_primary=False,
-                    hot_value=float(valid_score) if valid_score is not None else None,
-                    likes=valid_score,
+                    hot_value=float(score) if score is not None else None,
+                    likes=score,
+                    comments=valid_comments,
                 )
             )
         return items
@@ -896,7 +880,9 @@ class SourceCollector:
         host = parsed.hostname.lower()
         lock = self._host_locks.setdefault(host, asyncio.Lock())
         async with lock:
-            if host not in self._robots:
+            check_robots = definition is None or definition.kind == "html"
+            robot = self._robots.get(host)
+            if check_robots and robot is None:
                 robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
                 robots_response = await self._request_after_delay(
                     host,
@@ -904,18 +890,19 @@ class SourceCollector:
                     definition=definition,
                 )
                 if robots_response.status_code == 404:
-                    policy = RobotsPolicy([])
+                    robot = RobotsPolicy([])
                 elif robots_response.is_success:
-                    policy = RobotsPolicy(robots_response.text.splitlines())
+                    robot = RobotsPolicy(robots_response.text.splitlines())
                 else:
                     raise SourceError(
                         f"robots.txt returned HTTP {robots_response.status_code}; skipping this host",
                         retryable=robots_response.status_code >= 500,
                     )
-                self._robots[host] = policy
+                self._robots[host] = robot
 
-            robot = self._robots[host]
-            if not robot.can_fetch(self._user_agent(), url):
+            if check_robots and robot is not None and not robot.can_fetch(
+                self._user_agent(), url
+            ):
                 raise SourceError("robots.txt disallows this URL")
 
             minimum_delay = (
@@ -923,16 +910,38 @@ class SourceCollector:
                 if definition is not None
                 else MIN_HOST_DELAY_SECONDS
             )
-            delay = max(
-                minimum_delay,
-                float(robot.crawl_delay(self._user_agent()) or 0),
+            crawl_delay = (
+                robot.crawl_delay(self._user_agent())
+                if check_robots and robot is not None
+                else None
             )
+            delay = max(minimum_delay, float(crawl_delay or 0))
             response = await self._request_after_delay(
                 host,
                 url,
                 delay,
                 definition=definition,
             )
+            if response.status_code == 406 and definition and definition.key == "ai_hot":
+                logger.warning(
+                    "AI HOT returned HTTP 406; retrying with explicit JSON request headers."
+                )
+                response = await self._request_after_delay(
+                    host,
+                    url,
+                    delay,
+                    definition=definition,
+                    headers={
+                        "User-Agent": self._user_agent(),
+                        "Accept": "application/json",
+                    },
+                )
+                if not response.is_success:
+                    raise SourceError(
+                        f"AI HOT request failed: URL={url}; HTTP {response.status_code}; "
+                        f"response={response.text[:200]}",
+                        retryable=response.status_code >= 500,
+                    )
             if response.status_code == 429:
                 raise SourceError("source returned HTTP 429")
             if response.status_code >= 500:
@@ -954,6 +963,7 @@ class SourceCollector:
         delay: float = MIN_HOST_DELAY_SECONDS,
         *,
         definition: SourceDefinition | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         last_request = self._last_request_at.get(host)
         if last_request is not None:
@@ -966,7 +976,10 @@ class SourceCollector:
             if definition is not None
             else settings.fetch_timeout_seconds
         )
-        return await self._client_for(definition).get(url, timeout=timeout)
+        client = self._client_for(definition)
+        if headers is None:
+            return await client.get(url, timeout=timeout)
+        return await client.get(url, timeout=timeout, headers=headers)
 
     @staticmethod
     def _parse_feed(

@@ -150,8 +150,9 @@ def test_collector_uses_configured_sources_and_skips_disabled_source(
             for source in STATIC_SOURCES
             if source.key not in {"openai-news", "github_releases", "hacker_news"}
         }
-        assert len(definitions) == 10
+        assert len(definitions) == 9
         assert "zhihu_hot" not in {source.key for source in definitions}
+        assert "github_releases" not in {source.key for source in definitions}
         assert {
             source.key: source.poll_interval_minutes
             for source in definitions
@@ -232,10 +233,12 @@ def test_six_added_source_parsers_extract_items_and_keep_unknown_weibo_time():
     hn = SourceCollector._parse_hacker_news(
         [
             {
-                "id": 123,
+                "objectID": "123",
                 "title": "New AI research",
-                "time": int(now.timestamp()),
-                "score": 42,
+                "created_at": now.isoformat(),
+                "points": 42,
+                "num_comments": 8,
+                "url": "https://example.com/research",
             }
         ],
         definitions["hacker_news"],
@@ -336,11 +339,14 @@ def test_new_source_configuration_uses_requested_defaults_and_zhihu_is_disabled(
 
     assert keys <= definitions.keys()
     for key in keys:
-        assert definitions[key].enabled is (key != "zhihu_hot")
+        assert definitions[key].enabled is (
+            key not in {"zhihu_hot", "github_releases"}
+        )
         assert definitions[key].failure_threshold == 3
         assert definitions[key].cooldown_seconds == 3600
         assert definitions[key].proxy is None
     assert definitions["zhihu_hot"].enabled is False
+    assert definitions["github_releases"].enabled is False
     assert definitions["github_releases"].repositories == (
         "huggingface/transformers",
         "vllm-project/vllm",
@@ -392,10 +398,14 @@ def test_source_proxy_config_is_used_for_robots_and_content_requests(
             return FakeClient()
 
         monkeypatch.setattr(sources_module.httpx, "AsyncClient", fake_client)
-        definition = next(
-            source
-            for source in SourceCollector.definitions_for([])
-            if source.key == "weibo_hot"
+        definition = SourceCollector._apply_source_config(
+            SourceDefinition(
+                "weibo_hot",
+                "微博热搜",
+                "https://v2.xxapi.cn/api/weibohot",
+                "html",
+            ),
+            {"timeout_seconds": 10},
         )
         try:
             response = await collector._get_public_url(
@@ -412,6 +422,133 @@ def test_source_proxy_config_is_used_for_robots_and_content_requests(
             definition.url,
         ]
         assert all(timeout == 10 for _, timeout in requested)
+
+    asyncio.run(run_test())
+
+
+def test_json_api_does_not_fetch_robots_txt():
+    async def run_test():
+        requests: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(str(request.url))
+            return httpx.Response(200, json={"schemaVersion": 1, "items": [{}]})
+
+        collector = SourceCollector()
+        await collector._client.aclose()
+        collector._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        definition = SourceDefinition(
+            "ai_hot",
+            "AI HOT",
+            "https://aihot.news/api/v1/items",
+            "ai_hot",
+        )
+        try:
+            response = await collector._get_public_url(
+                definition.url,
+                definition=definition,
+            )
+            assert response.status_code == 200
+            assert requests == [definition.url]
+        finally:
+            await collector.close()
+
+    asyncio.run(run_test())
+
+
+def test_ai_hot_retries_406_with_json_headers(monkeypatch: pytest.MonkeyPatch):
+    async def run_test():
+        collector = SourceCollector()
+        requests: list[tuple[str, dict[str, str] | None]] = []
+
+        async def request_after_delay(
+            host: str,
+            url: str,
+            delay: float = 10,
+            *,
+            definition=None,
+            headers: dict[str, str] | None = None,
+        ) -> httpx.Response:
+            requests.append((url, headers))
+            if len(requests) == 1:
+                return httpx.Response(
+                    406,
+                    text="unsupported accept",
+                    request=httpx.Request("GET", url),
+                )
+            return httpx.Response(
+                200,
+                json={"schemaVersion": 1, "items": []},
+                request=httpx.Request("GET", url),
+            )
+
+        monkeypatch.setattr(collector, "_request_after_delay", request_after_delay)
+        definition = SourceDefinition(
+            "ai_hot",
+            "AI HOT",
+            "https://aihot.news/api/v1/items",
+            "ai_hot",
+        )
+        expected_user_agent = collector._user_agent()
+        try:
+            response = await collector._get_public_url(
+                definition.url,
+                definition=definition,
+            )
+        finally:
+            await collector.close()
+
+        assert response.status_code == 200
+        assert requests == [
+            (definition.url, None),
+            (
+                definition.url,
+                {
+                    "User-Agent": expected_user_agent,
+                    "Accept": "application/json",
+                },
+            ),
+        ]
+
+    asyncio.run(run_test())
+
+
+def test_ai_hot_final_406_reports_url_and_response_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def run_test():
+        collector = SourceCollector()
+        response_body = "x" * 250
+
+        async def request_after_delay(*_args, **_kwargs) -> httpx.Response:
+            return httpx.Response(
+                406,
+                text=response_body,
+                request=httpx.Request(
+                    "GET",
+                    "https://aihot.news/api/v1/items",
+                ),
+            )
+
+        monkeypatch.setattr(collector, "_request_after_delay", request_after_delay)
+        definition = SourceDefinition(
+            "ai_hot",
+            "AI HOT",
+            "https://aihot.news/api/v1/items",
+            "ai_hot",
+        )
+        try:
+            with pytest.raises(SourceError) as error:
+                await collector._get_public_url(
+                    definition.url,
+                    definition=definition,
+                )
+        finally:
+            await collector.close()
+
+        assert definition.url in str(error.value)
+        assert response_body[:200] in str(error.value)
+        assert len(str(error.value).split("response=", 1)[1]) == 200
 
     asyncio.run(run_test())
 
@@ -617,13 +754,14 @@ def test_candidate_groups_match_expanded_query_without_literal_original_terms():
 
 
 def test_candidate_groups_match_codex_version_on_official_feed():
+    published_at = datetime.now(timezone.utc).isoformat()
     official = SourceItem(
         "openai-news",
         "OpenAI News",
         "Introducing GPT-5.3-Codex",
         "https://openai.com/index/introducing-gpt-5-3-codex/",
         "GPT-5.3-Codex is a new coding model.",
-        "2026-12-15T10:00:00+00:00",
+        published_at,
         "OpenAI",
         True,
     )
@@ -1737,7 +1875,11 @@ def test_dashboard_and_monitor_api_work_without_external_credentials(
                 "weibo_hot",
             }
             assert all(
-                source["status"] == ("disabled" if source["source_key"] == "zhihu_hot" else "pending")
+                source["status"] == (
+                    "disabled"
+                    if source["source_key"] in {"zhihu_hot", "github_releases"}
+                    else "pending"
+                )
                 for source in sources
             )
             assert "SILICONFLOW_API_KEY" in (await client.get("/static/app.js")).text

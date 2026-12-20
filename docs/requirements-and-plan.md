@@ -70,7 +70,7 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 ## Responsible source collection
 
 - Use public feeds and public pages only. Do not bypass authentication, CAPTCHAs, access controls, or anti-bot protections.
-- Check and honor each host’s `robots.txt`; identify the crawler with a clear User-Agent; apply per-host pacing, caching/conditional requests, timeouts, and backoff.
+- Check and honor each host’s `robots.txt` when scraping HTML pages; do not apply page robots rules to public JSON APIs or RSS/Atom feeds. Identify the crawler with a clear User-Agent; apply per-host pacing, timeouts, and backoff.
 - Treat search-result pages as a best-effort adapter: their HTML/layout may change or access may be disallowed. Prefer RSS/Atom endpoints where available.
 - Do not crawl a source that forbids access. Make a blocked/unavailable source visible and continue with the other configured sources.
 - Keep source and crawl settings configurable rather than coupling the app to a single provider.
@@ -78,12 +78,12 @@ Provide a lightweight local web tool that monitors user-defined keywords and top
 ### Current source mix
 
 - OpenAI News RSS is enabled as a first-party primary source.
-- Other active sources are 百度热搜, IT之家, InfoQ 中文, 开源中国, GitHub Releases, Hacker News, QbitAI, AI HOT, and 微博热搜. User-selected GitHub repositories are configured in `sources.yaml`.
+- Other active sources are 百度热搜, IT之家, InfoQ 中文, 开源中国, Hacker News (Algolia API), QbitAI, AI HOT, and 微博热搜. GitHub Releases remains configured but is disabled after persistent SSL certificate validation failures; re-enable only after its network/proxy issue is resolved.
 - 阮一峰的网络日志, 少数派, 今日头条热榜, Google News RSS, and Bing News RSS have been removed. Keyword search endpoints are not generated per monitor.
 - 知乎热榜 uses the user-selected RSSHub route but remains disabled because the required robots.txt connectivity check timed out. Weibo's API did not provide publication timestamps; those entries must retain a null publication time.
 - RSS entries with a parseable publication time older than 72 hours are discarded. Undated hot-list entries are retained because their endpoints do not publish item timestamps.
 - Static feeds and hot-list entries are matched against normalized query terms in any order in the title and excerpt before AI assessment. This handles versioned names such as `codex 5.3` matching `GPT-5.3-Codex`. Similar titles from separate feeds are grouped, and persisted records merge normalized-title matches and source provenance.
-- Each source has independent enablement, proxy, timeout, failure threshold and cooldown settings in `sources.yaml`. Health is stored in SQLite; after three consecutive failures a source is skipped for its cooldown, then probed again. Success clears the failure count. A source failure must not stop other source adapters. Proxy credentials must never be logged; TLS verification and robots restrictions remain enabled.
+- Each source has independent enablement, proxy, timeout, failure threshold and cooldown settings in `sources.yaml`. Health is stored in SQLite; after three consecutive failures a source is skipped for its cooldown, then probed again. Success clears the failure count. A source failure must not stop other source adapters. Proxy credentials must never be logged; TLS verification remains enabled. `robots.txt` is enforced for HTML scraping, not public JSON APIs or RSS/Atom feeds.
 - Before literal matching, the configured AI provider expands monitor queries with bounded aliases, translations, and close paraphrases. The original query remains part of matching, and expansions are only retrieval hints; relevance scoring still assesses the original intent to limit semantic false positives. `tests/relevance_cases.json` defines positive paraphrase and negative same-entity cases. Run `python tests/evaluate_relevance.py` with an explicitly configured SiliconFlow API to evaluate actual model output against expected relevance and score ranges; ordinary pytest uses mocked completions and stays offline.
 - The standalone `tests/test_cn_sources.py` probe checks response format, parseable title/link/time fields and item counts; a successful HTTP status alone is not considered a usable source.
 - Playwright is intentionally excluded from the initial implementation because its browser runtime requires a separate download beyond pip.
@@ -139,7 +139,7 @@ Create a distinctive “Signal Harbor” newsroom console rather than a generic 
 - FastAPI Jinja templates: <https://fastapi.tiangolo.com/advanced/templates/>
 - Feedparser RSS/Atom entry fields and date variants: <https://feedparser.readthedocs.io/en/latest/common-rss-elements.html>
 - Python `urllib.robotparser` for robots permissions and crawl-delay: <https://docs.python.org/3/library/urllib.robotparser.html>
-- Active feeds and APIs: OpenAI News <https://openai.com/news/rss.xml>, GitHub Releases <https://api.github.com>, Hacker News Firebase <https://hacker-news.firebaseio.com/v0>, QbitAI <https://www.qbitai.com/feed>, AI HOT <https://aihot.news/api/v1/items>, and the user-selected Weibo hot-list API <https://v2.xxapi.cn/api/weibohot>. The Zhihu RSSHub endpoint <https://rsshub.app/zhihu/hot> remains disabled until its robots.txt check succeeds.
+- Configured feeds and APIs: OpenAI News <https://openai.com/news/rss.xml>, GitHub Releases <https://api.github.com> (disabled due to SSL certificate validation failures), Hacker News Algolia <https://hn.algolia.com/api/v1>, QbitAI <https://www.qbitai.com/feed>, AI HOT <https://aihot.news/api/v1/items>, and the user-selected Weibo hot-list API <https://v2.xxapi.cn/api/weibohot>. The Zhihu RSSHub endpoint <https://rsshub.app/zhihu/hot> remains disabled.
 - Per-source options and the five GitHub repositories are in `sources.yaml`. For private proxy credentials, use `SOURCE_<SOURCE_KEY>_PROXY` environment variables rather than committing credentials.
 
 ## Operational configuration

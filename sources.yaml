@@ -25,7 +25,8 @@ sources:
     failure_threshold: 3
     cooldown_seconds: 3600
   github_releases:
-    enabled: true
+    # Disabled after persistent SSL certificate validation failures; re-enable after proxy/network repair.
+    enabled: false
     proxy: null
     failure_threshold: 3
     cooldown_seconds: 3600
@@ -45,7 +46,7 @@ sources:
     cooldown_seconds: 3600
     timeout_seconds: 10
     min_request_interval_seconds: 1
-    endpoint: https://hacker-news.firebaseio.com/v0
+    endpoint: https://hn.algolia.com/api/v1
     item_limit: 10
   qbitai:
     enabled: true

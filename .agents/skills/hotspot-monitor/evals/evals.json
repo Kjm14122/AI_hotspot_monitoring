@@ -1,0 +1,39 @@
+{
+  "skill_name": "hotspot-monitor",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "今日AI热点，帮我做一份简短中文简报，最多20条。",
+      "expected_output": "A current Chinese Markdown list with no more than 20 items, links and publication times, provenance labels, heat ordering based only on observed signals, and a note on source coverage.",
+      "files": [],
+      "expectations": [
+        "Checks QbitAI, GitHub Releases, Hacker News, and AI HOT or explicitly identifies any unavailable source.",
+        "Does not use any prohibited source.",
+        "Every listed item has a title, HTTPS link, source, publication time or an explicit missing-time label, and an accurate provenance label.",
+        "Returns at most 20 items and does not fabricate popularity or corroboration."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "给我一份 AI 日报，重点关注刚发布的开源模型和社区讨论；如果有来源访问失败也继续整理。",
+      "expected_output": "A Chinese Markdown roundup that continues with available sources after failures, prioritizes observed heat and freshness, and reports skipped sources.",
+      "files": [],
+      "expectations": [
+        "Uses the four required sources and continues after an individual source fails.",
+        "Labels Hacker News as community discussion rather than proof of a claim.",
+        "Reports source errors and does not silently substitute prohibited sources."
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "请检查热点监控 Skill 里量子位、GitHub Releases、Hacker News 和 AI HOT 的适配器是否能解析标题与链接，并确认一个源超时不会阻止其他源返回。",
+      "expected_output": "Runs the offline regression tests and describes the optional live smoke command without running an unrequested scheduled task.",
+      "files": [],
+      "expectations": [
+        "Runs the tests under the Skill directory.",
+        "Confirms all four adapters are covered by title/link parsing tests.",
+        "Confirms timeout isolation is tested and does not claim that a live connectivity check ran unless it did."
+      ]
+    }
+  ]
+}
